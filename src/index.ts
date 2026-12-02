@@ -1,3 +1,4 @@
+import { combinedFiveMinuteSql, type FiveMinutePlan, fiveMinutePlan, sameFiveMinuteDefinition } from "./five-minute-history.js";
 import { mapHistoryRequests } from "./history-request-work.js";
 import { BackgroundCacheSeed } from "./background-cache-seed.js";
 import { apiMigrationState, automationCacheTopics } from "./migration-state.js";
@@ -502,6 +503,8 @@ const swaggerDoc = {
             schema: { type: "integer" },
             description: "Return sampled buckets capped to this number of points. Requires explicit from and to.",
           },
+          { name: "envelope", in: "query", required: false, schema: { type: "boolean" },
+            description: "Append bucketMin and bucketMax to sampled numeric point history." },
           {
             name: "bucketMs",
             in: "query",
@@ -884,6 +887,7 @@ const catchAllRegistrationOptions: Parameters<typeof apiInput.registerCatchAll>[
       required: false,
       description: "Return sampled buckets capped to this number of points. Requires explicit from and to.",
     },
+    { name: "envelope", type: "boolean", required: false, description: "Include minimum and maximum in each sampled numeric bucket." },
     {
       name: "bucketMs",
       type: "number",
@@ -1117,6 +1121,7 @@ async function handleApiRequest(event: UnsEvents["apiGetEvent"], requestId: stri
       const dedupeApplied = canApplyDedupe(dedupeRequested, tableColumns);
       let sampling: HistorySamplingInfo;
       let sql: string;
+      let plans: FiveMinutePlan[] = [];
       if (summaryOnly) {
         sampling = { mode: "summary" };
         sql = buildSummarySql(source, parsedPath, range, temporal, tableColumns);
@@ -1156,7 +1161,16 @@ async function handleApiRequest(event: UnsEvents["apiGetEvent"], requestId: stri
             temporal,
             [metricColumn, ...(unitColumn ? [unitColumn] : [])],
           );
-          sql = buildBucketSql(sourceSql, temporal, metricColumn, unitColumn, aggregate, bucketMs, requestedMetricColumn);
+          const envelope = toBoolean(query?.["envelope"]);
+          sql = buildBucketSql(sourceSql, temporal, metricColumn, unitColumn, aggregate, bucketMs, requestedMetricColumn, envelope);
+          if (!dedupeApplied && !parsedPath.captureSessionId &&
+              metricColumn === "numberValue" && temporal.fromColumn === temporal.toColumn &&
+              (aggregate === "min" || aggregate === "max" || aggregate === "last")) {
+            const candidates = tables.map(table => fiveMinutePlan({ table, columns: tableColumns, clock: temporal.fromColumn, unit: unitColumn,
+              ...range, bucketMs, aggregate, pathPredicates: buildPathPredicates(parsedPath, tableColumns),
+              envelope, outputColumn: requestedMetricColumn }));
+            if (candidates.every((p): p is FiveMinutePlan => p !== null)) plans = candidates;
+          }
         }
       } else {
         if (transform === "delta") {
@@ -1187,7 +1201,25 @@ async function handleApiRequest(event: UnsEvents["apiGetEvent"], requestId: stri
         }
       }
 
-      const rawResult = await readHistory(tables, "query", () => queryQuestDb(questdb, sql, rawExportCancellation?.signal));
+      let rolledResult: Awaited<ReturnType<typeof queryQuestDb>> | undefined;
+      const readyViews = new Set<string>();
+      for (const plan of plans) {
+        try {
+          const metadata = await queryQuestDb(questdb, plan.catalog);
+          const row = metadata.data[0];
+          if (Array.isArray(row) && sameFiveMinuteDefinition(row[0], plan.definition)) readyViews.add(plan.table);
+        } catch {
+          // Older QuestDB versions may lack this catalog capability.
+        }
+      }
+      if (readyViews.size) {
+        try {
+          rolledResult = await queryQuestDb(questdb, combinedFiveMinuteSql(plans, readyViews));
+        } catch {
+          readyViews.clear(); // A view may disappear between discovery and the read.
+        }
+      }
+      const rawResult = rolledResult ?? await readHistory(tables, "query", () => queryQuestDb(questdb, sql, rawExportCancellation?.signal));
       const result = sampling.mode === "bucketed" && sampling.transform === "delta"
         ? buildBoundaryCounterDeltaResponse(
             rawResult,
@@ -1211,6 +1243,11 @@ async function handleApiRequest(event: UnsEvents["apiGetEvent"], requestId: stri
 
       const exportPage = exportRange ? completeRawExportPage(result, limit) : null;
       const stats = {
+        ...(sampling.mode === "bucketed" && transform === "raw" && toBoolean(query?.["envelope"]) ? { envelope: true } : {}),
+        ...(rolledResult && plans.length === 1 ? { materializedView: plans[0]!.name } : {}),
+        historyReads: tables.map(table => readyViews.has(table)
+          ? { table, view: table + "_5m" }
+          : { table, view: null, reason: plans.length ? "no-usable-view" : "query-requires-base" }),
         ...(exportRange ? { exportWindow: "half-open" } : {}),
         table: tables.length === 1 ? tables[0] : null,
         history: historySourceMetadata(tables, mappings, missingTables),
@@ -3140,6 +3177,7 @@ function buildBucketSql(
   aggregate: AggregateMode,
   bucketMs: number,
   outputMetricColumn: string | null = null,
+  envelope = false,
 ): string {
   const timeBucketExpression = `timestamp_floor('${bucketMs}T', ${quoteIdentifier(temporal.fromColumn)})`;
   const aggregateExpression = buildAggregateExpression(metricColumn, aggregate);
@@ -3157,6 +3195,7 @@ function buildBucketSql(
       selectParts.push(`last(${quoteIdentifier(unitColumn)}) AS ${quoteIdentifier(unitAlias)}`);
     }
   }
+  if (envelope) selectParts.push(`min(${quoteIdentifier(metricColumn)}) AS bucketMin`, `max(${quoteIdentifier(metricColumn)}) AS bucketMax`);
   return `
     SELECT ${selectParts.join(", ")}
     FROM (${sourceSql})

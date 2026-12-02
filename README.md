@@ -378,3 +378,39 @@ proof for Raw Excel export. An older Controller remains compatible.
 Version 4.1.20 uses UNS Kit 3.0.25. Controller 2.2.15 Raw Excel export requires
 this API version or newer; deploy the API before using that export. The existing
 Controller compatibility range remains unchanged for other consumers.
+
+### Five-minute historian views
+
+Sampled single-topic GETs support `envelope=true` to append numeric
+`bucketMin` and `bucketMax` to each bucket alongside the selected aggregate.
+The existing tuple and column metadata format also applies to the envelope.
+
+An operator can provision a QuestDB materialized view for a numeric point table.
+For a table with designated timestamp `time`, a full signal path in `topic`,
+metric `numberValue`, and unit `uom`, use this definition:
+
+```sql
+CREATE MATERIALIZED VIEW readings_5m AS (
+  SELECT time, topic, min(numberValue) lo, max(numberValue) hi,
+         last(numberValue) v, last(uom) unit, last(time) observed
+  FROM readings SAMPLE BY 5m
+) PARTITION BY DAY;
+```
+
+Use the base table name plus `_5m` and its designated timestamp. Include every
+present path column in this order: `topic, asset, objectType, objectId, attribute, fullTopic`.
+Use the unit column selected by the API, omitting the unit projection when there
+is none. The API checks this SELECT definition and the QuestDB catalog for each
+eligible read. For aligned ranges, Last, Min and Max can combine complete
+five-minute buckets with base rows at the inclusive upper edge. The API reports
+the selected view in `stats.materializedView`. Incompatible queries, a missing
+or lagging view, and tables with TTL use the existing base query. SQL deduplication,
+interval overlap, capture sessions and merged sources also use that path.
+
+For compatible retained sources, the GET planner makes the same choice per
+table. A single query merges interior view buckets and raw rows, retaining
+event timestamps and the source-table tie-break for Last. All sources receive
+the same measurement-time range, including late arrivals across a handover.
+`stats.historyReads` reports the table, the view actually read (or null), and
+a base-read reason. Count, Sum, Avg and requests with active row deduplication
+keep their existing base-history semantics.
