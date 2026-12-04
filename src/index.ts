@@ -1,4 +1,5 @@
-import { combinedFiveMinuteSql, type FiveMinutePlan, fiveMinutePlan, sameFiveMinuteDefinition } from "./five-minute-history.js";
+import { checkFiveMinuteViews, combinedFiveMinuteSql, type FiveMinutePlan, type FiveMinuteViewState, fiveMinutePlan,
+  HISTORIAN_RESPONSE_BUDGET_MS, readWithinHistorianBudget } from "./five-minute-history.js";
 import { mapHistoryRequests } from "./history-request-work.js";
 import { BackgroundCacheSeed } from "./background-cache-seed.js";
 import { apiMigrationState, automationCacheTopics } from "./migration-state.js";
@@ -993,7 +994,9 @@ apiInput.event.on("apiGetEvent", async (event: UnsEvents["apiGetEvent"]) => {
 
 async function handleApiRequest(event: UnsEvents["apiGetEvent"], requestId: string): Promise<void> {
   const { req, res } = event;
-  let rawExportCancellation: ReturnType<typeof cancelRawExportOnDisconnect> | undefined;
+  const historyStartedAt = performance.now();
+  let historyCancellation: ReturnType<typeof cancelRawExportOnDisconnect> | undefined;
+  let historianBudget: AbortSignal | undefined;
   try {
     // Intercept POST /api/catchall/batch before the normal GET handler
     if (isBatchRequest(req)) {
@@ -1106,15 +1109,15 @@ async function handleApiRequest(event: UnsEvents["apiGetEvent"], requestId: stri
     const exportRange = rawExportRange(query, range, { summary: summaryOnly, sampled: sampledRequested, transform, dedupe: dedupeRequested, maxLookbackHours: questdb.maxLookbackHours });
     if (exportRange) {
       Object.assign(range, exportRange);
-      rawExportCancellation = cancelRawExportOnDisconnect(res);
+      historyCancellation = cancelRawExportOnDisconnect(res);
     }
     const parsedPath = { ...parseUnsPath(topic), captureSessionId: parseCaptureSessionId(query?.["sessionId"]) };
     await readAvailableHistory({
       tables: candidateTables, mappings,
       allowMissingRetained: !tableFromQuery && !tableFromDataSource && !exportRange && transform !== "delta",
-      signal: rawExportCancellation?.signal,
+      signal: historyCancellation?.signal,
     }, async (tables, missingTables) => {
-      const { source, schema: tableSchema } = combineHistorySchemas(tables, await mapHistoryRequests(tables, 1, name => readHistory([name], "schema", () => getTableSchema(questdb, name, rawExportCancellation?.signal)), rawExportCancellation?.signal), mappings);
+      const { source, schema: tableSchema } = combineHistorySchemas(tables, await mapHistoryRequests(tables, 1, name => readHistory([name], "schema", () => getTableSchema(questdb, name, historyCancellation?.signal)), historyCancellation?.signal), mappings);
       assertHistoryTransform(source, transform);
       const tableColumns = tableSchema.columns;
       const temporal = resolveTemporalStrategy(tableColumns, exportRange ? "timestamp" : timeField);
@@ -1203,23 +1206,35 @@ async function handleApiRequest(event: UnsEvents["apiGetEvent"], requestId: stri
 
       let rolledResult: Awaited<ReturnType<typeof queryQuestDb>> | undefined;
       const readyViews = new Set<string>();
-      for (const plan of plans) {
-        try {
-          const metadata = await queryQuestDb(questdb, plan.catalog);
-          const row = metadata.data[0];
-          if (Array.isArray(row) && sameFiveMinuteDefinition(row[0], plan.definition)) readyViews.add(plan.table);
-        } catch {
-          // Older QuestDB versions may lack this catalog capability.
+      let viewStates = new Map<string, FiveMinuteViewState>();
+      if (plans.length) {
+        if (!historianBudget) {
+          historyCancellation ??= cancelRawExportOnDisconnect(res);
+          const remaining = HISTORIAN_RESPONSE_BUDGET_MS - Math.ceil(performance.now() - historyStartedAt);
+          const deadline = remaining > 0 ? AbortSignal.timeout(remaining) : AbortSignal.abort();
+          historianBudget = AbortSignal.any([historyCancellation.signal, deadline]);
         }
-      }
-      if (readyViews.size) {
-        try {
-          rolledResult = await queryQuestDb(questdb, combinedFiveMinuteSql(plans, readyViews));
-        } catch {
-          readyViews.clear(); // A view may disappear between discovery and the read.
+        const budget = historianBudget;
+        viewStates = await checkFiveMinuteViews(plans, (catalog, signal) => queryQuestDb(questdb, catalog, signal), budget);
+        for (const [table, state] of viewStates) if (state === "ready") readyViews.add(table);
+        if (readyViews.size && !budget.aborted) {
+          try {
+            rolledResult = await queryQuestDb(questdb, combinedFiveMinuteSql(plans, readyViews), budget);
+          } catch {
+            for (const table of readyViews) viewStates.set(table, "view-read-failed");
+          }
         }
+        if (!rolledResult) readyViews.clear();
+        const unselected = [...viewStates].filter(([table]) => !readyViews.has(table));
+        if (unselected.length) logger.info({ component: "questdb-query-diagnostics", event: "history.view-unavailable", requestId,
+          views: unselected.map(([table, state]) => ({ table, state })) });
       }
-      const rawResult = rolledResult ?? await readHistory(tables, "query", () => queryQuestDb(questdb, sql, rawExportCancellation?.signal));
+      const rawResult = rolledResult ?? await readHistory(tables, "query", () => {
+        const budget = historianBudget;
+        return budget
+          ? readWithinHistorianBudget(budget, () => queryQuestDb(questdb, sql, budget))
+          : queryQuestDb(questdb, sql, historyCancellation?.signal);
+      });
       const result = sampling.mode === "bucketed" && sampling.transform === "delta"
         ? buildBoundaryCounterDeltaResponse(
             rawResult,
@@ -1247,7 +1262,8 @@ async function handleApiRequest(event: UnsEvents["apiGetEvent"], requestId: stri
         ...(rolledResult && plans.length === 1 ? { materializedView: plans[0]!.name } : {}),
         historyReads: tables.map(table => readyViews.has(table)
           ? { table, view: table + "_5m" }
-          : { table, view: null, reason: plans.length ? "no-usable-view" : "query-requires-base" }),
+          : { table, view: null, reason: plans.length ? "no-usable-view" : "query-requires-base",
+              ...(viewStates.has(table) ? { viewState: viewStates.get(table) } : {}) }),
         ...(exportRange ? { exportWindow: "half-open" } : {}),
         table: tables.length === 1 ? tables[0] : null,
         history: historySourceMetadata(tables, mappings, missingTables),
@@ -1291,7 +1307,7 @@ async function handleApiRequest(event: UnsEvents["apiGetEvent"], requestId: stri
       res.status(200).json(payload);
     });
   } catch (error) {
-    if (rawExportCancellation?.signal.aborted || res.destroyed) return;
+    if (historyCancellation?.signal.aborted || res.destroyed) return;
     if (error instanceof AuthorizationStatusError || error instanceof HttpError || error instanceof CatchallParameterError || error instanceof HistorySourceError || error instanceof HistoryReadError || error instanceof QueryWorkloadError || error instanceof QuestDbQueryError) {
       res.status(error.status).json({ error: error.message, requestId, ...((error instanceof HistoryReadError || error instanceof HistorySourceError) && error.diagnostic ? { diagnostic: error.diagnostic } : {}) });
       return;
@@ -1300,7 +1316,7 @@ async function handleApiRequest(event: UnsEvents["apiGetEvent"], requestId: stri
     logger.error({ component: "questdb-query-diagnostics", event: "http.failed", requestId, message: "Catch-all request failed; inspect correlated query diagnostics." });
     res.status(500).json({ error: "Internal server error", requestId });
   } finally {
-    rawExportCancellation?.dispose();
+    historyCancellation?.dispose();
     queryDiagnostics.finishRequest(res.statusCode);
   }
 }

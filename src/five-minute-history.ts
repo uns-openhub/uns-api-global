@@ -1,3 +1,5 @@
+import { setTimeout as delay } from "node:timers/promises";
+import { QuestDbRequestError } from "./history-source-diagnostics.js";
 import { escapeLiteral, quoteIdentifier } from "./catchall-helpers.js";
 
 const STEP = 300_000;
@@ -23,15 +25,22 @@ export function fiveMinutePlan(input: PlanInput) {
     ...(unit ? [`last(${unit}) unit`] : []), `last(${clock}) observed`];
   const definition = `select ${fields.join(",")} from ${table} sample by 5m`;
   const literal = escapeLiteral(name);
-  const catalog = `select m.view_sql from materialized_views() m
+  const catalog = `select m.view_sql, case
+    when m.view_status='valid' and m.refresh_limit=0
+      and m.refresh_base_table_txn=m.base_table_txn and m.refresh_base_table_txn>=0
+      and v.ttlValue=0 and b.ttlValue=0 and b.designatedTimestamp=${escapeLiteral(clock)}
+      and not w.suspended and w.writerTxn=w.sequencerTxn then 'ready'
+    when w.suspended then 'wal-suspended'
+    when m.refresh_limit<>0 or v.ttlValue<>0 or b.ttlValue<>0 or b.designatedTimestamp<>${escapeLiteral(clock)} then 'incompatible'
+    when m.view_status='refreshing' then 'refreshing'
+    when m.view_status='valid' and (m.refresh_base_table_txn<>m.base_table_txn or m.refresh_base_table_txn<0) then 'refresh-lag'
+    when m.view_status='valid' and w.writerTxn<>w.sequencerTxn then 'wal-lag'
+    else 'unavailable'
+    end as eligibility from materialized_views() m
     join tables() v on m.view_name=v.table_name
     join tables() b on m.base_table_name=b.table_name
     join wal_tables() w on m.view_name=w.name
-    where m.view_name=${literal} and m.base_table_name=${escapeLiteral(table)}
-    and m.view_status='valid' and m.refresh_limit=0
-    and m.refresh_base_table_txn=m.base_table_txn and m.refresh_base_table_txn>=0
-    and v.ttlValue=0 and b.ttlValue=0 and b.designatedTimestamp=${escapeLiteral(clock)}
-    and not w.suspended and w.writerTxn=w.sequencerTxn`;
+    where m.view_name=${literal} and m.base_table_name=${escapeLiteral(table)}`;
   const where = input.pathPredicates.join(" AND ");
   const boundary = escapeLiteral(new Date(edge).toISOString());
   const ts = quoteIdentifier(clock);
@@ -69,4 +78,63 @@ export function combinedFiveMinuteSql(plans: FiveMinutePlan[], ready: Set<string
 export function sameFiveMinuteDefinition(actual: unknown, expected: string): boolean {
   const normalize = (sql: string) => sql.trim().replace(/\s+/g," ").replace(/\s*([(),])\s*/g,"$1").toLowerCase();
   return typeof actual === "string" && normalize(actual) === normalize(expected);
+}
+
+const catalogStates = ["ready", "wal-suspended", "incompatible", "refreshing", "refresh-lag", "wal-lag", "unavailable"] as const;
+type CatalogState = typeof catalogStates[number];
+export type FiveMinuteViewState = CatalogState | "missing-metadata" | "definition-mismatch" | "catalog-error" | "view-read-failed";
+const transientStates: ReadonlySet<FiveMinuteViewState> = new Set(["refreshing", "refresh-lag", "wal-lag"]);
+const VIEW_CHECK_BUDGET_MS = 1_000;
+const VIEW_RECHECK_DELAY_MS = 200;
+const MAX_VIEW_CHECKS = 3;
+export const HISTORIAN_RESPONSE_BUDGET_MS = 10_000;
+
+type ViewQuery = (sql: string, signal: AbortSignal) => Promise<{ data: unknown[] }>;
+
+async function checkView(plan: FiveMinutePlan, query: ViewQuery, signal: AbortSignal): Promise<FiveMinuteViewState> {
+  try {
+    const { data } = await query(plan.catalog, signal);
+    const row = data[0];
+    if (!Array.isArray(row)) return "missing-metadata";
+    if (!sameFiveMinuteDefinition(row[0], plan.definition)) return "definition-mismatch";
+    const state = catalogStates.find(candidate => candidate === row[1]);
+    return state ?? "unavailable";
+  } catch {
+    return "catalog-error";
+  }
+}
+
+/** Briefly wait for a valid view to catch up, without assuming that late rows only affect the newest bucket. */
+export async function checkFiveMinuteViews(plans: FiveMinutePlan[], query: ViewQuery, requestSignal: AbortSignal) {
+  const signal = AbortSignal.any([requestSignal, AbortSignal.timeout(VIEW_CHECK_BUDGET_MS)]);
+  const states = new Map<string, FiveMinuteViewState>(plans.map(plan => [plan.table, "catalog-error"]));
+  let pending = plans;
+  for (let attempt = 0; attempt < MAX_VIEW_CHECKS && pending.length && !signal.aborted; attempt++) {
+    if (attempt > 0) {
+      try { await delay(VIEW_RECHECK_DELAY_MS, undefined, { signal }); }
+      catch (error) { if (signal.aborted) break; throw error; }
+    }
+    // Earlier ready answers may have aged while another table caught up.
+    for (const plan of pending) states.set(plan.table, "catalog-error");
+    for (const plan of pending) {
+      if (signal.aborted) break;
+      states.set(plan.table, await checkView(plan, query, signal));
+    }
+    if (![...states.values()].some(state => transientStates.has(state))) break;
+    pending = pending.filter(plan => {
+      const state = states.get(plan.table)!;
+      return state === "ready" || transientStates.has(state);
+    });
+  }
+  return states;
+}
+
+export async function readWithinHistorianBudget<T>(signal: AbortSignal, read: () => Promise<T>): Promise<T> {
+  try {
+    signal.throwIfAborted();
+    return await read();
+  } catch (error) {
+    if (signal.aborted) throw new QuestDbRequestError("timeout");
+    throw error;
+  }
 }

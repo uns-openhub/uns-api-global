@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { combinedFiveMinuteSql, fiveMinutePlan, sameFiveMinuteDefinition } from "../src/five-minute-history.js";
+import { setTimeout as delay } from "node:timers/promises";
+import { checkFiveMinuteViews, combinedFiveMinuteSql, fiveMinutePlan, readWithinHistorianBudget, sameFiveMinuteDefinition } from "../src/five-minute-history.js";
+import { HistoryReadError, readHistory } from "../src/history-source-diagnostics.js";
 
 const input = { table:"readings", columns:new Set(["topic","fullTopic"]), clock:"time", unit:"uom",
   from:"2026-11-01T00:00:00Z", to:"2026-11-30T23:59:59.999Z", bucketMs:1800000, aggregate:"last" as const,
@@ -29,4 +31,48 @@ test("mixed sources keep both event-time ranges and stable source ordering for L
   assert.ok(!sql.includes('from "later_5m"'));
   assert.match(sql,/order by observed,source_name/);
   assert.ok(second.baseRows.includes(input.from) && second.baseRows.includes(input.to));
+});
+
+
+test("rechecks a lagging view and discards a previously ready view that has since fallen behind", async () => {
+  const first = fiveMinutePlan(input)!;
+  const second = fiveMinutePlan({ ...input, table: "second" })!;
+  const calls = new Map<string, number>();
+  const states = await checkFiveMinuteViews([first, second], async sql => {
+    const plan = sql === first.catalog ? first : second;
+    const attempt = (calls.get(plan.table) ?? 0) + 1;
+    calls.set(plan.table, attempt);
+    const reason = plan === first
+      ? attempt === 1 ? "ready" : "wal-lag"
+      : attempt === 1 ? "refresh-lag" : "ready";
+    return { data: [[plan.definition, reason]] };
+  }, new AbortController().signal);
+  assert.deepEqual([...states.entries()], [["readings", "wal-lag"], ["second", "ready"]]);
+  assert.equal(calls.get("readings"), 3);
+});
+
+test("never waits for an incompatible or missing view", async () => {
+  const first = fiveMinutePlan(input)!;
+  const second = fiveMinutePlan({ ...input, table: "second" })!;
+  let calls = 0;
+  const states = await checkFiveMinuteViews([first, second], async sql => {
+    calls++;
+    return { data: sql === first.catalog ? [[first.definition, "incompatible"]] : [] };
+  }, new AbortController().signal);
+  assert.deepEqual([...states.entries()], [["readings", "incompatible"], ["second", "missing-metadata"]]);
+  assert.equal(calls, 2);
+});
+
+test("a bounded fallback fails with a structured database timeout and prevents later dispatch", async () => {
+  const budget = AbortSignal.timeout(10);
+  let calls = 0;
+  const read = () => readHistory(["readings"], "query", () => readWithinHistorianBudget(budget, async () => {
+    calls++;
+    return delay(1_000, undefined, { signal: budget });
+  }));
+  const expected = (error: unknown) => error instanceof HistoryReadError && error.status === 503 &&
+    error.diagnostic.code === "HISTORY_DATABASE_TIMEOUT";
+  await assert.rejects(read(), expected);
+  await assert.rejects(read(), expected);
+  assert.equal(calls, 1);
 });
