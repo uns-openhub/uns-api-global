@@ -1144,7 +1144,8 @@ async function handleApiRequest(event: UnsEvents["apiGetEvent"], requestId: stri
         }
         const budget = historianBudget;
         const monthly = range.from && range.to && Date.parse(range.to) - Date.parse(range.from) >= 28 * 86_400_000 - 1;
-        viewStates = await checkFiveMinuteViews(plans, (catalog, signal) => queryQuestDb(questdb, catalog, signal), budget, !!monthly);
+        viewStates = await checkFiveMinuteViews(plans, (catalog, signal) => queryQuestDb(questdb, catalog, signal), budget, !!monthly,
+          readiness => logger.info({ component: "questdb-query-diagnostics", event: "history.view-readiness", requestId, ...readiness }));
         for (const [table, state] of viewStates) if (state === "ready") readyViews.add(table);
         if (readyViews.size && !budget.aborted) {
           try {

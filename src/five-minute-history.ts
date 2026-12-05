@@ -88,6 +88,21 @@ const transientStates: ReadonlySet<FiveMinuteViewState> = new Set(["refreshing",
 const VIEW_CHECK_BUDGET_MS = 1_000;
 const VIEW_RECHECK_DELAY_MS = 200;
 const MAX_VIEW_CHECKS = 3;
+const MONTHLY_VIEW_CHECK_BUDGET_MS = 5_000;
+const MONTHLY_FIRST_RECHECK_MS = 75;
+const MONTHLY_MAX_RECHECK_MS = 250;
+
+interface ViewProbe {
+  table: string;
+  state: FiveMinuteViewState;
+  attempt: number;
+  elapsedMs: number;
+}
+interface ViewReadiness {
+  attempts: number;
+  elapsedMs: number;
+  transitions: ViewProbe[];
+}
 export const HISTORIAN_RESPONSE_BUDGET_MS = 10_000;
 
 type ViewQuery = (sql: string, signal: AbortSignal) => Promise<{ data: unknown[] }>;
@@ -110,13 +125,17 @@ async function checkView(plan: FiveMinutePlan, query: ViewQuery, signal: AbortSi
 }
 
 /** Briefly wait for a valid view to catch up, without assuming that late rows only affect the newest bucket. */
-export async function checkFiveMinuteViews(plans: FiveMinutePlan[], query: ViewQuery, requestSignal: AbortSignal, waitForMonthlyView = false) {
-  const signal = AbortSignal.any([requestSignal, AbortSignal.timeout(waitForMonthlyView ? 5_000 : VIEW_CHECK_BUDGET_MS)]);
+export async function checkFiveMinuteViews(plans: FiveMinutePlan[], query: ViewQuery, requestSignal: AbortSignal, waitForMonthlyView = false, report?: (readiness: ViewReadiness) => void) {
+  const started = performance.now();
+  const transitions: ViewProbe[] = [];
+  const previous = new Map<string, FiveMinuteViewState>();
+  let attempts = 0;
+  const signal = AbortSignal.any([requestSignal, AbortSignal.timeout(waitForMonthlyView ? MONTHLY_VIEW_CHECK_BUDGET_MS : VIEW_CHECK_BUDGET_MS)]);
   const states = new Map<string, FiveMinuteViewState>(plans.map(plan => [plan.table, "catalog-error"]));
   let pending = plans;
-  for (let attempt = 0; attempt < (waitForMonthlyView ? 7 : MAX_VIEW_CHECKS) && pending.length && !signal.aborted; attempt++) {
+  for (let attempt = 0; (waitForMonthlyView || attempt < MAX_VIEW_CHECKS) && pending.length && !signal.aborted; attempt++) {
     if (attempt > 0) {
-      try { await delay(waitForMonthlyView ? Math.min(1_000, VIEW_RECHECK_DELAY_MS * attempt) : VIEW_RECHECK_DELAY_MS, undefined, { signal }); }
+      try { await delay(waitForMonthlyView ? Math.min(MONTHLY_MAX_RECHECK_MS, MONTHLY_FIRST_RECHECK_MS * attempt) : VIEW_RECHECK_DELAY_MS, undefined, { signal }); }
       catch (error) { if (signal.aborted) break; throw error; }
     }
     // Earlier ready answers may have aged while another table caught up.
@@ -125,9 +144,14 @@ export async function checkFiveMinuteViews(plans: FiveMinutePlan[], query: ViewQ
     }
     for (const plan of pending) {
       if (signal.aborted) break;
+      attempts = attempt + 1;
       const state = await checkView(plan, query, signal);
       if (signal.aborted && transientStates.has(states.get(plan.table)!)) break;
       states.set(plan.table, state);
+      if (report && previous.get(plan.table) !== state) {
+        transitions.push({ table: plan.table, state, attempt: attempts, elapsedMs: Math.round(performance.now() - started) });
+        previous.set(plan.table, state);
+      }
     }
     if (![...states.values()].some(state => transientStates.has(state))) break;
     pending = pending.filter(plan => {
@@ -135,6 +159,7 @@ export async function checkFiveMinuteViews(plans: FiveMinutePlan[], query: ViewQ
       return state === "ready" || transientStates.has(state);
     });
   }
+  report?.({ attempts, elapsedMs: Math.round(performance.now() - started), transitions });
   if (waitForMonthlyView && !requestSignal.aborted) {
     if ([...states.values()].includes("queue-busy")) throw new QueryWorkloadError("queue-timeout");
     const lagging = [...states].filter(([, state]) => transientStates.has(state)).map(([table]) => table);
