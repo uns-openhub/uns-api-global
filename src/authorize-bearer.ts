@@ -14,7 +14,7 @@ export async function authorizeBearer<T extends Record<string, unknown>>(
   return claims;
 }
 
-/** Runtime inspection returns unfiltered trigger/capture values. It is an
+/** Query diagnostics expose process-wide operational details. It is an
  * administrator UI operation, not a data endpoint for machine credentials. */
 export function canInspectRuntime(claims: Record<string, unknown>): boolean {
   return !hasMachineAuthorizationHint(claims) &&

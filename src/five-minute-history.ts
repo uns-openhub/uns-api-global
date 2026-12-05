@@ -1,3 +1,4 @@
+import { QueryWorkloadError } from "./query-diagnostics.js";
 import { setTimeout as delay } from "node:timers/promises";
 import { HistoryReadError, QuestDbRequestError } from "./history-source-diagnostics.js";
 import { escapeLiteral, quoteIdentifier } from "./catchall-helpers.js";
@@ -82,8 +83,8 @@ export function sameFiveMinuteDefinition(actual: unknown, expected: string): boo
 
 const catalogStates = ["ready", "wal-suspended", "incompatible", "refreshing", "refresh-lag", "wal-lag", "unavailable"] as const;
 type CatalogState = typeof catalogStates[number];
-export type FiveMinuteViewState = CatalogState | "missing-metadata" | "definition-mismatch" | "catalog-error" | "view-read-failed";
-const transientStates: ReadonlySet<FiveMinuteViewState> = new Set(["refreshing", "refresh-lag", "wal-lag"]);
+export type FiveMinuteViewState = CatalogState | "missing-metadata" | "definition-mismatch" | "queue-busy" | "catalog-error" | "view-read-failed";
+const transientStates: ReadonlySet<FiveMinuteViewState> = new Set(["refreshing", "refresh-lag", "wal-lag", "queue-busy"]);
 const VIEW_CHECK_BUDGET_MS = 1_000;
 const VIEW_RECHECK_DELAY_MS = 200;
 const MAX_VIEW_CHECKS = 3;
@@ -99,7 +100,11 @@ async function checkView(plan: FiveMinutePlan, query: ViewQuery, signal: AbortSi
     if (!sameFiveMinuteDefinition(row[0], plan.definition)) return "definition-mismatch";
     const state = catalogStates.find(candidate => candidate === row[1]);
     return state ?? "unavailable";
-  } catch {
+  } catch (error) {
+    if (error instanceof QueryWorkloadError) {
+      if (error.code === "queue-full" || error.code === "queue-timeout") return "queue-busy";
+      throw error;
+    }
     return "catalog-error";
   }
 }
@@ -131,6 +136,7 @@ export async function checkFiveMinuteViews(plans: FiveMinutePlan[], query: ViewQ
     });
   }
   if (waitForMonthlyView && !requestSignal.aborted) {
+    if ([...states.values()].includes("queue-busy")) throw new QueryWorkloadError("queue-timeout");
     const lagging = [...states].filter(([, state]) => transientStates.has(state)).map(([table]) => table);
     if (lagging.length) throw new HistoryReadError(503, "Five-minute history is refreshing.", {
       code: "HISTORY_VIEW_REFRESHING", scope: "source", phase: "query", tables: lagging,

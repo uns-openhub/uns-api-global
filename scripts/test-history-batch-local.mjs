@@ -92,8 +92,6 @@ try {
       if (request.query?.includes("QuestDBMappings")) return send(res, 200, { data: { QuestDBMappings: ["history_retained", "history_current"].map((tableName, i) => ({ tableName, topicPrefix: "enterprise/#", processName: "local-archiver", packageName: "local-archiver", version: "1", historyId: String(i), historyRevision: "1", retiredAt: i ? null : "2026-10-01T00:00:00Z" })) } });
       return send(res, 200, { data: { GetUnsNodes: cacheContention ? Array.from({ length: 100 }, (_, id) => ({ id, type: "Attribute", fullTopic: topics[0].replace("point-0", `point-${100 + id}`) })) : [] } });
     }
-    if (req.url?.startsWith("/api/triggers")) return send(res, 200, { triggers: [] });
-    if (req.url?.startsWith("/api/captures")) return send(res, 200, { captures: [] });
     send(res, 200, {});
   }));
   const reserve = net.createServer(); reserve.listen(0, "127.0.0.1"); await once(reserve, "listening");

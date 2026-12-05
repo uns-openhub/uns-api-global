@@ -494,3 +494,21 @@ test("live snapshot is bounded; cache counters, background purpose and logging f
   await broken.query("db", "SELECT 1", "health", async () => value());
   assert.equal(broken.snapshot()["active"], 0);
 });
+
+test("an interactive waiter keeps its place behind an admitted seed past the ordinary queue deadline", async () => {
+  const { diagnostics } = fixture({ maxConcurrent: 1, queueTimeoutMs: 10 });
+  const started = deferred(), hold = deferred();
+  const seed = diagnostics.runBackground("cache-seed", () =>
+    diagnostics.query("db", "SELECT 1", "latest-fallback", async () => {
+      started.resolve();
+      await hold.promise;
+      return value();
+    }));
+  await started.promise;
+  const read = diagnostics.runRequest("first", "history", () =>
+    diagnostics.query("db", "SELECT 2", "schema", async () => value(2)));
+  await delay(50);
+  hold.resolve();
+  await seed;
+  assert.deepEqual(await read, { data: [2] });
+});

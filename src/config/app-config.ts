@@ -14,7 +14,7 @@ export interface ProjectAppConfig {
         processName: string;
         handover?: boolean;
         /** Opt-in controller-correlated MQTT handover protocol. */
-        handoverProtocol?: "correlated-v1" | undefined;
+        handoverProtocol?: ("correlated-v1" | "correlated-v2") | undefined;
         /** Optional PM2/controller supervisor guard settings for this RTT instance. */
         supervisor?: {
             /** Enable controller/PM2 supervisor handling for this RTT instance. */
@@ -289,6 +289,8 @@ export interface ProjectAppConfig {
         cache?: boolean;
     }[];
     catchAll?: {
+        /** Serve historical reads only. Requires disabled handover, a unique process name and the /history-read base path. */
+        historyReader?: boolean | undefined;
         /** Path prefix exposed for the catch-all API (avoid /api to not clash with controller). */
         apiBasePath?: string;
         /** Path where the catch-all Swagger JSON is served. */
