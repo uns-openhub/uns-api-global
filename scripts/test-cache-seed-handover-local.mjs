@@ -67,8 +67,6 @@ try {
       if(q.includes('QuestDBMappings'))return send(res,200,{data:{QuestDBMappings:[{tableName:'history_current',topicPrefix:'enterprise/#',processName:'local-archiver',packageName:'local-archiver',version:'1',historyId:'1',historyRevision:'1',retiredAt:null}]}});
       return send(res,200,{data:{GetUnsNodes:topics.map((fullTopic,id)=>({id,type:'Attribute',fullTopic}))}});
     }
-    if(req.url?.startsWith('/api/triggers'))return send(res,200,{triggers:[]});
-    if(req.url?.startsWith('/api/captures'))return send(res,200,{captures:[]});
     send(res,200,{});
   }));
   const reserve=net.createServer();reserve.listen(0,'127.0.0.1');await once(reserve,'listening');const mqttPort=reserve.address().port;await new Promise(done=>reserve.close(done));

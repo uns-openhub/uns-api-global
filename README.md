@@ -11,7 +11,6 @@ last-value cache.
 - Fetch current values or time ranges for multiple topic paths.
 - Return raw rows, summaries, or bucketed numeric series.
 - Derive boundary-aware deltas from absolute counter history.
-- Inspect trigger and capture runtime state.
 - Enforce `read:uns` scopes and path access rules.
 - Publish service metadata and dependency health to the DataHub controller.
 
@@ -105,10 +104,6 @@ confirmed by `principalType: "user"` does not need that capability. Older
 Controllers that provide neither the marker nor a principal type cannot safely
 classify callers, so these calls also fail closed. Upgrade the Controller first.
 
-Trigger and capture runtime inspection returns unfiltered operational values and
-therefore requires an administrator's user token. Service and machine tokens are
-not authorized to inspect those endpoints, even when they have UNS read access.
-
 Checks have a 1500 ms timeout, at most 16 concurrent calls, no waiting queue, 1024
 cached user token digests and a one-second failure cooldown. Concurrent requests
 for a token without service hints can share a check only when the Controller
@@ -142,8 +137,7 @@ stop-before-start transition, then use matching compatible peers for hot moves.
 Never bypass a mixed-format refusal by changing the application contract label.
 
 Since 4.1.25, initial last-value cache recovery is disposable background work. A stateful
-successor starts it after importing the source's automation operands and taking
-ownership. Releasing the source stops new seed lookups, waits for the already
+successor starts it after taking ownership. Releasing the source stops new seed lookups, waits for the already
 admitted bounded reads, and rejects late seed writes. Existing cache values and
 the shared SDK's accepted-work, ownership and uncertain-write checks remain in
 force. This does not move persistent queues or guarantee an outage-free route.
@@ -205,8 +199,6 @@ pnpm run sync-uns-metadata
 - `GET /api/catchall/{topicPath}` queries one full UNS attribute path.
 - `POST /api/catchall/batch/last` returns the latest values for multiple paths.
 - `POST /api/catchall/batch/range` returns range data for multiple paths.
-- `GET /api/catchall/triggers/runtime` reports trigger runtime state.
-- `GET /api/catchall/captures/runtime` reports capture runtime state.
 
 Batch range work follows the effective per-process database allocation, including
 any static deployment budget. Paths retain input order; source schemas are read
@@ -414,3 +406,9 @@ the same measurement-time range, including late arrivals across a handover.
 `stats.historyReads` reports the table, the view actually read (or null), and
 a base-read reason. Count, Sum, Avg and requests with active row deduplication
 keep their existing base-history semantics.
+
+### History read replicas
+
+Enable `catchAll.historyReader` on dedicated instances with unique UNS process names and handover disabled. Configure the matching controller name, version and instance ID under Controller's `unsApiGlobal.historyReaders`. Keep the same data sources and authorization settings on every reader. Sampled GET history requests can use these replicas. The ordinary API instance continues to serve latest values and batch requests.
+
+Built-in Triggers and Captures have been retired. Existing measurements can still be queried by topic and session ID. Before replacing an older runtime, finish active capture sessions and pending audit delivery on that runtime. Check that the older evaluator has stopped before enabling any replacement microservice.

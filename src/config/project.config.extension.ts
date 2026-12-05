@@ -174,6 +174,7 @@ export const projectExtrasSchema = z.object({
     ),
   catchAll: z
     .object({
+      historyReader: z.boolean().optional().describe("Serve historical reads only. Requires disabled handover, a unique process name and the /history-read base path."),
       apiBasePath: z
         .string()
         .default("/api/catchall")

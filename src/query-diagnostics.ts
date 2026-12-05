@@ -318,6 +318,11 @@ export class QueryDiagnostics {
     }
     if (this.queue.length + this.coalescedWaiters >= this.options.maxQueued)
       return Promise.reject(new QueryWorkloadError("queue-full"));
+    // A seed lookup already in QuestDB can take several seconds. Keep the
+    // interactive waiter in its priority position until that lookup yields.
+    const waitingForSeed = admission.workload === "interactive" &&
+      [...this.activeQueries.values()].some(query => query["operation"] === "cache-seed");
+    const waitMs = waitingForSeed ? Math.max(this.options.queueTimeoutMs, 5_000) : this.options.queueTimeoutMs;
     return new Promise((resolve, reject) => {
       const entry = {
         admission,
@@ -329,7 +334,7 @@ export class QueryDiagnostics {
           const index = this.queue.indexOf(entry);
           if (index >= 0) this.queue.splice(index, 1);
           reject(new QueryWorkloadError("queue-timeout"));
-        }, this.options.queueTimeoutMs),
+        }, waitMs),
       };
       const abort = () => {
         const index = this.queue.indexOf(entry);

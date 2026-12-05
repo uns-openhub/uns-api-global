@@ -2,7 +2,6 @@ import { checkFiveMinuteViews, combinedFiveMinuteSql, type FiveMinutePlan, type 
   HISTORIAN_RESPONSE_BUDGET_MS, readWithinHistorianBudget } from "./five-minute-history.js";
 import { mapHistoryRequests } from "./history-request-work.js";
 import { BackgroundCacheSeed } from "./background-cache-seed.js";
-import { apiMigrationState, automationCacheTopics } from "./migration-state.js";
 import { BoundedTopicRefresh, topicSubscriptionDelta } from "./bounded-topic-refresh.js";
 import { rawExportRange, completeRawExportPage, cancelRawExportOnDisconnect } from './raw-export-window.js';
 import { BudgetedFallbackRotation } from "./budgeted-fallback-rotation.js";
@@ -44,16 +43,6 @@ import "@uns-kit/api";
 import { type UnsProxyProcessWithApi } from "@uns-kit/api";
 import { projectExtrasSchema, type ProjectExtras, type DataSourceConfig } from "./config/project.config.extension.js";
 import { isHistoryAllowed, isCacheAllowed, resolveTablePrefix, getCacheTopicFilters, matchesTopic } from "./topic-matcher.js";
-import { TriggerRegistry } from "./triggers/registry.js";
-import { TriggerPublisher } from "./triggers/publisher.js";
-import { TriggerService } from "./triggers/service.js";
-import { CaptureRegistry } from "./captures/registry.js";
-import { CapturePublisher } from "./captures/publisher.js";
-import { CaptureAuditOutbox } from "./captures/audit-outbox.js";
-import { sendCaptureAudit } from "./captures/audit-transport.js";
-import type { RegistryHealth } from "./controller-registry-health.js";
-import path from "node:path";
-import { CaptureService, type CaptureSessionAuditEvent } from "./captures/service.js";
 import { ControllerEntityBindingClient } from "./entity-binding-client.js";
 import { EntityLastValueCache } from "./entity-last-value-cache.js";
 import {
@@ -170,6 +159,11 @@ const NON_VALUE_COLUMNS = new Set([
 requireSafeRequestLogging(apiRequestLogging);
 const config = await ConfigFile.loadConfig();
 const { authorization: authorizationConfig, questdb, catchAll, lastValueCache: lastValueCacheConfig, dataSources } = parseProjectExtras(config);
+const historyReader = catchAll.historyReader === true;
+if (historyReader && (config.uns.handover !== false || config.uns.handoverProtocol || config.uns.instanceMode === "handover"
+    || catchAll.apiBasePath !== "/history-read" || config.uns.processName === "uns-api-global")) {
+  throw new Error("A history reader requires its own process name, /history-read base path and disabled handover.");
+}
 const verifiedRequestClaims = new WeakMap<object, JwtClaims>();
 const queryBudget = resolveQueryDeploymentBudget(questdb.queryDiagnostics);
 // Identical cold-schema reads also consume coalesced waiting slots. Keep
@@ -214,7 +208,6 @@ const entityBindingClient = controllerGraphqlUrl
   : null;
 const infraChannel = resolveMqttChannel(config.infra as MqttChannelConfig);
 const inputChannel = resolveMqttChannel(config.infra as MqttChannelConfig, config.input as MqttChannelConfig | undefined);
-const outputChannel = resolveMqttChannel(config.infra as MqttChannelConfig, config.output as MqttChannelConfig | undefined);
 const envJwtSecret = process.env["UNS_API_JWT_SECRET"]?.trim();
 
 if (!config.uns?.jwksWellKnownUrl && !envJwtSecret) {
@@ -235,7 +228,6 @@ const catchAllAuth: CatchAllAuthConfig = config.uns?.jwksWellKnownUrl
 
 const acceptedWork = new ProcessWork();
 const backgroundTimers: ReturnType<typeof setInterval>[] = [];
-let captureAuditOutbox: CaptureAuditOutbox | undefined;
 let ownershipPrepared = false;
 const statefulMigration = config.uns.handoverProtocol === "correlated-v2";
 const unsProxyProcess = new UnsProxyProcess(infraChannel.host, {
@@ -247,24 +239,14 @@ const unsProxyProcess = new UnsProxyProcess(infraChannel.host, {
       ownershipPrepared = false;
       backgroundCacheSeed.pause();
       backgroundTimers.forEach(clearInterval);
-      if (automationHealthTimer) clearTimeout(automationHealthTimer);
       routeOwnerRegistration?.stop();
-      triggerService?.pauseForHandover();
-      captureService?.pauseForHandover();
     },
     drain: async () => {
       await acceptedWork.drain();
-      await triggerService?.drainForHandover();
-      await captureService?.drainForHandover();
       await routeOwnerRegistration?.drain();
-      await captureAuditOutbox?.flush();
-      if (captureAuditOutbox?.pendingCount()) throw Error("Capture audit remains unconfirmed; migration is blocked");
-      await captureAuditOutbox?.stop();
     },
     onActivate: async () => {
       ownershipPrepared = true;
-      await triggerService?.start();
-      await captureService?.start();
       await publishApiGlobalServiceMetadata();
       await controllerServiceRegistration?.refresh();
       await routeOwnerRegistration?.renew();
@@ -272,29 +254,10 @@ const unsProxyProcess = new UnsProxyProcess(infraChannel.host, {
     },
   },
   handoverState: {
-    contract: createApplicationHandoverContract("data-api-cache-automation-v1", JSON.parse(JSON.stringify({ catchAll, dataSources, lastValueCacheConfig }))),
-    exportState: () => {
-      const triggers = triggerService?.exportMigrationState() ?? null;
-      const captures = captureService?.exportMigrationState() ?? null;
-      const cacheTopics = automationCacheTopics([triggers?.definitions, captures?.definitions]);
-      const cache = cacheTopics.flatMap(topic => lastValueMap.has(topic) ? [[topic, lastValueMap.get(topic)]] : []);
-      return JSON.parse(JSON.stringify({ cacheTopics, cache, triggers, captures }));
-    },
-    validateState: validateMigrationState,
-    importState: async value => {
-      // A target cache seed admitted before ownership may still finish. Settle
-      // it before applying the exact source operands, including absent values.
-      backgroundCacheSeed.pause();
-      await acceptedWork.drain();
-      const state = validateMigrationState(value);
-      for (const topic of state.cacheTopics) lastValueMap.delete(topic);
-      for (const [topic, entry] of state.cache) {
-        lastValueMap.set(topic, entry as LastValueEntry);
-        entityLastValueMap.updateTopic(topic, entry as LastValueEntry);
-      }
-      if (state.triggers) triggerService!.importMigrationState(state.triggers);
-      if (state.captures) captureService!.importMigrationState(state.captures);
-    },
+    contract: createApplicationHandoverContract("data-api-read-cache-v1", JSON.parse(JSON.stringify({ catchAll, dataSources, lastValueCacheConfig }))),
+    exportState: () => ({}),
+    validateState: validateReadCacheState,
+    importState: validateReadCacheState,
   },
   ...mqttChannelParameters(infraChannel),
 }) as UnsProxyProcessWithApi;
@@ -310,21 +273,8 @@ const apiOptions: IApiProxyOptions = config.uns?.jwksWellKnownUrl
       jwtSecret: envJwtSecret!,
     };
 
-const apiInput = await unsProxyProcess.createApiProxy("general-api", apiOptions);
+const apiInput = await unsProxyProcess.createApiProxy("general-api", historyReader ? { ...apiOptions, apiBasePath } : apiOptions);
 let latestQuestDbHealth: QuestDbDependencyHealth | null = null;
-const automationHealth = new Map<string, RegistryHealth>();
-let automationHealthTimer: ReturnType<typeof setTimeout> | null = null;
-function reportAutomationHealth(health: RegistryHealth): void {
-  automationHealth.set(health.id, health);
-  if (automationHealthTimer) return;
-  automationHealthTimer = setTimeout(() => {
-    automationHealthTimer = null;
-    if (!unsProxyProcess.isActive()) return;
-    void acceptedWork.track(publishApiGlobalServiceMetadata().catch(() => logger.warn("Automation dependency health publication failed.")));
-  }, 250);
-  automationHealthTimer.unref?.();
-}
-
 async function refreshQuestDbHealth(): Promise<QuestDbDependencyHealth> {
   const checkedAt = new Date().toISOString();
   try {
@@ -351,12 +301,13 @@ async function refreshQuestDbHealth(): Promise<QuestDbDependencyHealth> {
 
 async function publishApiGlobalServiceMetadata() {
   const health = latestQuestDbHealth ?? (await refreshQuestDbHealth());
+  if (historyReader) return;
   await unsProxyProcess.publishServiceMetadata({
     serviceId: "uns-api-global",
     kind: "core",
     label: "UNS API Global",
-    description: "Serves catch-all data APIs, assistant data views, graphing, trigger runtime inspection, and capture runtime.",
-    capabilities: ["catchall-api", "assistant-data", "graphs", "trigger-runtime", "capture-runtime"],
+    description: "Serves catch-all data APIs, assistant data views, and graphing.",
+    capabilities: ["catchall-api", "assistant-data", "graphs"],
     apiRoutes: [
       {
         path: apiBasePath,
@@ -371,17 +322,9 @@ async function publishApiGlobalServiceMetadata() {
         path: `${apiBasePath}/batch/range`,
         kind: "api-route",
       },
-      {
-        path: `${apiBasePath}/triggers/runtime`,
-        kind: "api-route",
-      },
-      {
-        path: `${apiBasePath}/captures/runtime`,
-        kind: "api-route",
-      },
     ],
     extra: {
-      dependencies: [health, ...automationHealth.values()],
+      dependencies: [health],
       questdbHealth: health,
     },
   });
@@ -399,7 +342,7 @@ async function registerApiGlobalService(): Promise<void> {
     client: controllerClient,
     service: {
       id: "uns-api-global",
-      capabilities: ["catchall-api", "assistant-data", "graphs", "trigger-runtime", "capture-runtime"],
+      capabilities: ["catchall-api", "assistant-data", "graphs"],
       healthContract: "service-metadata-v1",
       processName: config.uns.processName,
     },
@@ -409,7 +352,7 @@ async function registerApiGlobalService(): Promise<void> {
 
 const managedService = !!process.env["RTT_NODE"]?.trim() && !!process.env["RTT_INSTANCE_ID"]?.trim();
 if (managedService && !controllerClient) throw new Error("Controller-managed UNS API Global requires config.uns.rest for service registration.");
-const controllerServiceRegistration = managedService ? new ControllerServiceRegistration(registerApiGlobalService, ready => {
+const controllerServiceRegistration = managedService && !historyReader ? new ControllerServiceRegistration(registerApiGlobalService, ready => {
   if (ready) logger.info("Controller-managed service registration confirmed.");
   else logger.warn("Controller-managed service registration unavailable; initialization continues and registration will retry.");
 }) : undefined;
@@ -933,6 +876,12 @@ const catchAllTopicFilters = Array.from(
   ),
 );
 
+// A reader needs an SDK route receipt, but must never advertise itself as
+// the ordinary catch-all owner for the service's data sources.
+const registrationFilters = historyReader
+  ? [`uns-infra/${config.uns.processName}/history-reader-route`]
+  : (catchAllTopicFilters.length ? catchAllTopicFilters : ["#"]);
+
 const routeEnvironment = routeRegistrationEnvironment(process.env);
 const routeOwnerRegistration = routeEnvironment ? new RouteOwnerRegistration({ ...routeEnvironment,
   active: () => !statefulMigration || ownershipPrepared,
@@ -942,7 +891,7 @@ const routeOwnerRegistration = routeEnvironment ? new RouteOwnerRegistration({ .
     else logger.warn("Runtime route ownership registration unavailable; retrying in the background.");
   },
   onReady: async () => {
-    for (const filter of catchAllTopicFilters.length ? catchAllTopicFilters : ["#"]) await apiInput.registerCatchAll(filter, catchAllRegistrationOptions);
+    for (const filter of registrationFilters) await apiInput.registerCatchAll(filter, catchAllRegistrationOptions);
   },
 }) : undefined;
 apiInput.event.on("unsProxyProducedApiCatchAll", event => {
@@ -950,7 +899,7 @@ apiInput.event.on("unsProxyProducedApiCatchAll", event => {
   catch { logger.warn("Route ownership registration received inconsistent runtime origins."); }
 });
 
-for (const topicFilter of catchAllTopicFilters.length ? catchAllTopicFilters : ["#"]) {
+for (const topicFilter of registrationFilters) {
   await apiInput.registerCatchAll(topicFilter, catchAllRegistrationOptions);
 }
 
@@ -974,11 +923,8 @@ apiInput.event.on("apiGetEvent", async (event: UnsEvents["apiGetEvent"]) => {
   res.setHeader("x-request-id", requestId);
 
   const pathForDiagnostics = normalizeRequestPath(req.path ?? "");
-  const runtimeInspection = runtimeInspectionKind(pathForDiagnostics, apiBasePath);
   const operation = isBatchRequest(req) ? (resolveBatchMode(req, req.body) === "range" ? "batch-range" : "batch-last")
     : isQueryDiagnosticsRequest(pathForDiagnostics, apiBasePath) ? "query-diagnostics"
-    : runtimeInspection === "triggers" ? "trigger-runtime"
-    : runtimeInspection === "captures" ? "capture-runtime"
     : isSwaggerDefinitionRequest(pathForDiagnostics, catchAll.swaggerPath) ? "swagger" : "history";
   const handle = () => queryDiagnostics.runRequest(requestId, operation, () => handleApiRequest(event, requestId));
   // This service's GET/HEAD handlers and POST batch endpoints only read data.
@@ -998,6 +944,11 @@ async function handleApiRequest(event: UnsEvents["apiGetEvent"], requestId: stri
   let historyCancellation: ReturnType<typeof cancelRawExportOnDisconnect> | undefined;
   let historianBudget: AbortSignal | undefined;
   try {
+    if (historyReader && (req.method !== "GET" || isBatchRequest(req) ||
+        runtimeInspectionKind(normalizeRequestPath(req.path ?? ""), apiBasePath))) {
+      res.status(404).end();
+      return;
+    }
     // Intercept POST /api/catchall/batch before the normal GET handler
     if (isBatchRequest(req)) {
       await handleBatchRequest(req, res, requestId);
@@ -1016,31 +967,8 @@ async function handleApiRequest(event: UnsEvents["apiGetEvent"], requestId: stri
     queryDiagnostics.authenticate(authenticatedClaims);
     verifiedRequestClaims.set(req, authenticatedClaims);
 
-    // Runtime inspection includes unfiltered values and is admin-only, for
-    // direct, mounted and Controller-rebased paths alike.
-    const runtimeInspection = runtimeInspectionKind(requestPath, apiBasePath);
-    if (runtimeInspection && !canInspectRuntime(authenticatedClaims)) throw new HttpError(403, "Administrator role required");
-    if (runtimeInspection === "triggers") {
-      if (!triggerService) {
-        res.status(503).json({ error: "Trigger service not yet started" });
-        return;
-      }
-      res.status(200).json({
-        states: triggerService.getRuntimeStates(),
-        capturedAt: new Date().toISOString(),
-      });
-      return;
-    }
-
-    if (runtimeInspection === "captures") {
-      if (!captureService) {
-        res.status(503).json({ error: "Capture service not yet started" });
-        return;
-      }
-      res.status(200).json({
-        states: captureService.getRuntimeStates(),
-        capturedAt: new Date().toISOString(),
-      });
+    if (runtimeInspectionKind(requestPath, apiBasePath)) {
+      res.status(404).end();
       return;
     }
 
@@ -1221,7 +1149,8 @@ async function handleApiRequest(event: UnsEvents["apiGetEvent"], requestId: stri
         if (readyViews.size && !budget.aborted) {
           try {
             rolledResult = await queryQuestDb(questdb, combinedFiveMinuteSql(plans, readyViews), budget);
-          } catch {
+          } catch (error) {
+            if (error instanceof QueryWorkloadError) throw error;
             for (const table of readyViews) viewStates.set(table, "view-read-failed");
           }
         }
@@ -1350,10 +1279,6 @@ const latestLookupCoordinator = new LatestLookupCoordinator<{ entry: LastValueEn
 });
 let lvMqttInput: UnsMqttProxy | undefined;
 let lvActiveTopics: string[] = [];
-let triggerService: TriggerService | undefined;
-let triggerOutputProxy: UnsMqttProxy | undefined;
-let captureService: CaptureService | undefined;
-let captureOutputProxy: UnsMqttProxy | undefined;
 
 function sanitizeTopic(topic: string): string {
   return typeof topic === "string" && topic.endsWith("/") ? topic.slice(0, -1) : topic;
@@ -1498,31 +1423,6 @@ async function initLastValueCache(): Promise<void> {
     const topic = sanitizeTopic(mqttEvent.topic ?? "");
     if (!topic) return;
     updateLastValue(topic, mqttEvent.message);
-    // Trigger evaluation hot-path.  Service skips fast (O(1) topic
-    // index lookup) when no trigger is watching this topic.  We pull
-    // the freshly-cached entry rather than re-parsing the packet.
-    if (triggerService) {
-      const entry = lastValueMap.get(topic);
-      if (entry) {
-        triggerService.onMessage({
-          topic,
-          value: entry.values?.["value"] ?? null,
-          uom: entry.uom,
-          sourceTimestamp: entry.timestamp,
-        });
-      }
-    }
-    if (captureService) {
-      const entry = lastValueMap.get(topic);
-      if (entry) {
-        void acceptedWork.track(captureService.onMessage({
-          topic,
-          sourceTimestamp: entry.timestamp,
-        })).catch((err) => {
-          logger.warn(`[captures] onMessage failed: ${err instanceof Error ? err.message : err}`);
-        });
-      }
-    }
   });
 
   // Periodic topic refresh
@@ -1572,164 +1472,6 @@ async function initLastValueCache(): Promise<void> {
   logger.info("[last-value-cache] Initialized.");
 }
 
-// ─── Trigger Service (Stage 1: high / low / event) ──────────────────────────
-//
-// Polls controller's GET /api/triggers, evaluates incoming MQTT
-// messages against each matching trigger (edge-only, with optional
-// cooldown), and republishes a uns-kit message to the trigger's
-// outputTopic when a fire decision lands.  Output flows through a
-// dedicated UnsMqttProxy on the configured `output.host` so the
-// trigger fires feed back into the same broker that other producers
-// publish to (uns-archiver picks them up via its catch-all flow).
-
-async function initTriggerService(): Promise<void> {
-  if (!controllerRestUrl) {
-    logger.info("[triggers] No uns.rest configured — trigger service disabled.");
-    return;
-  }
-  // Dedicated proxy (handover off — passive publisher only).
-  const trProcess = unsProxyProcess;
-  triggerOutputProxy = await trProcess.createUnsMqttProxy(
-    outputChannel.host,
-    "triggerOutput",
-    config.uns.instanceMode ?? "wait",
-    config.uns.handover ?? true,
-    {
-      handoverStateContract: "api-trigger-output-v1",
-      ...mqttChannelParameters(outputChannel),
-      // No subscriptions — this proxy only publishes.
-      mqttSubToTopics: ["$none"],
-      subscribeThrottlingDelay: 0,
-    },
-  );
-
-  const registry = new TriggerRegistry({
-    controllerRestUrl,
-    getAccessToken: async () => {
-      try {
-        return (await controllerTokenProvider.getAccessToken()) ?? null;
-      } catch {
-        return null;
-      }
-    },
-    refreshIntervalMs: lastValueCacheConfig.topicRefreshIntervalMs ?? 30_000,
-    onHealthChange: reportAutomationHealth,
-  });
-  const publisher = new TriggerPublisher({
-    publish: async ({ outputTopic, payload }) => {
-      try {
-        await acceptedWork.track(triggerOutputProxy!.publishMessage(outputTopic, payload));
-      } catch (err) {
-        logger.warn(
-          `[triggers] publish to ${outputTopic} failed: ${err instanceof Error ? err.message : err}`,
-        );
-        throw err;
-      }
-    },
-  });
-  triggerService = new TriggerService({
-    registry,
-    publisher,
-    // Stage 2: cross-topic reads.  Compare reads the peer operand;
-    // string reads the snapshotTopics at fire time.  Hand the
-    // last-value cache through as a read-only accessor.  Returns
-    // null on miss so the evaluator can SUPPRESS with the right
-    // reason ('peer_value_missing' / 'stale_snapshot').
-    getLastValue: (topic: string) => {
-      const entry = lastValueMap.get(topic);
-      if (!entry) return null;
-      return {
-        value: entry.values?.["value"] ?? null,
-        uom: entry.uom,
-        time: entry.timestamp,
-        receivedAt: entry.receivedAt,
-      };
-    },
-    onFire: (event) => {
-      if (!captureService) return;
-      return acceptedWork.track(captureService.onTriggerFire({
-        triggerId: event.trigger.id,
-        triggerName: event.trigger.name,
-        firedAt: new Date(event.firedAtMs).toISOString(),
-      }));
-    },
-  });
-  await triggerService.prepareForHandover();
-  logger.info("[triggers] Initialized.");
-}
-
-async function initCaptureService(): Promise<void> {
-  if (!controllerRestUrl) {
-    logger.info("[captures] No uns.rest configured — capture service disabled.");
-    return;
-  }
-  const captureProcessName = `${config.uns.processName}-captures`;
-  const captureProcess = unsProxyProcess;
-  captureOutputProxy = await captureProcess.createUnsMqttProxy(
-    outputChannel.host,
-    "captureOutput",
-    config.uns.instanceMode ?? "wait",
-    config.uns.handover ?? true,
-    {
-      handoverStateContract: "api-capture-output-v1",
-      ...mqttChannelParameters(outputChannel),
-      mqttSubToTopics: ["$none"],
-      subscribeThrottlingDelay: 0,
-    },
-  );
-
-  const registry = new CaptureRegistry({
-    controllerRestUrl,
-    getAccessToken: async () => {
-      try {
-        return (await controllerTokenProvider.getAccessToken()) ?? null;
-      } catch {
-        return null;
-      }
-    },
-    refreshIntervalMs: lastValueCacheConfig.topicRefreshIntervalMs ?? 30_000,
-    onHealthChange: reportAutomationHealth,
-  });
-  const publisher = new CapturePublisher({
-    publish: async ({ outputTopic, payload }) => {
-      try {
-        await acceptedWork.track(captureOutputProxy!.publishMessage(outputTopic, payload));
-      } catch (err) {
-        logger.warn(
-          `[captures] publish to ${outputTopic} failed: ${err instanceof Error ? err.message : err}`,
-        );
-        throw err;
-      }
-    },
-  });
-  const auditOutbox = new CaptureAuditOutbox({
-    directory: path.join(path.dirname(process.env["UNS_CONFIG_PATH"] ?? "config.json"), "capture-audit"),
-    onHealthChange: reportAutomationHealth,
-    send: event => sendCaptureAudit({controllerRestUrl, getAccessToken: () => controllerTokenProvider.getAccessToken(), event}),
-  });
-  captureAuditOutbox = auditOutbox;
-  await auditOutbox.start();
-  captureService = new CaptureService({
-    registry,
-    publisher,
-    canRecord: () => auditOutbox.canRecord(),
-    auditSession: event => auditOutbox.enqueue({...event,runtimeProcess:captureProcessName}),
-    getLastValue: (topic: string) => {
-      const entry = lastValueMap.get(topic);
-      if (!entry) return null;
-      return {
-        value: entry.values?.["value"] ?? null,
-        values: entry.values,
-        uom: entry.uom,
-        time: entry.timestamp,
-        receivedAt: entry.receivedAt,
-      };
-    },
-  });
-  await captureService.prepareForHandover();
-  logger.info("[captures] Initialized.");
-}
-
 const backgroundCacheSeed = new BackgroundCacheSeed<{ entry: LastValueEntry; sql: string }>({
   hasValue: topic => lastValueMap.has(topic),
   load: tryQuestDbLastRowFallback,
@@ -1744,7 +1486,7 @@ const backgroundCacheSeed = new BackgroundCacheSeed<{ entry: LastValueEntry; sql
 });
 
 function startCacheSeed(): void {
-  if (!lastValueCacheConfig.enabled) return;
+  if (historyReader || !lastValueCacheConfig.enabled) return;
   void acceptedWork.track(queryDiagnostics.runBackground("cache-seed", async () => {
     const result = await backgroundCacheSeed.start(lvActiveTopics);
     logger.info(`[last-value-cache] Seeded ${result.inserted} entries from QuestDB (${lastValueMap.size} total in cache).`);
@@ -3574,21 +3316,12 @@ function isSwaggerDefinitionRequest(requestPath: string, configuredSwaggerPath: 
 }
 
 
-function validateMigrationState(value: unknown) {
-  const state = apiMigrationState.parse(value);
-  if (!!state.triggers !== !!triggerService || !!state.captures !== !!captureService) throw Error("Automation capability set differs");
-  if (state.triggers) triggerService!.validateMigrationState(state.triggers);
-  if (state.captures) captureService!.validateMigrationState(state.captures);
-  const expectedTopics = automationCacheTopics([state.triggers?.definitions, state.captures?.definitions]);
-  if (JSON.stringify(state.cacheTopics) !== JSON.stringify(expectedTopics) || state.cache.some(([topic]) => !state.cacheTopics.includes(topic)))
-    throw Error("Automation cache dependency set differs");
-  return state;
+function validateReadCacheState(value: unknown): void {
+  if (!value || typeof value !== "object" || Array.isArray(value) || Object.keys(value).length)
+    throw Error("Unexpected state for the rebuildable read cache.");
 }
 
-await initLastValueCache();
-await initTriggerService();
-await initCaptureService();
-for (const proxy of [triggerOutputProxy, captureOutputProxy]) proxy?.event.on("error", () => acceptedWork.fail());
+if (!historyReader) await initLastValueCache();
 await unsProxyProcess.prepareHandover(config.uns.instanceMode ?? "handover", config.uns.handover ?? true);
 unsProxyProcess.enableMigrationDrain();
 unsProxyProcess.installSignalHandlers();

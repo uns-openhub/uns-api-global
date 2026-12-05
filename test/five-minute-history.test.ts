@@ -1,3 +1,4 @@
+import { QueryWorkloadError } from "../src/query-diagnostics.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { setTimeout as delay } from "node:timers/promises";
@@ -95,4 +96,15 @@ test("persistent monthly refresh lag identifies the source before raw fallback",
     error instanceof HistoryReadError && error.status === 503 &&
     error.diagnostic.code === "HISTORY_VIEW_REFRESHING" &&
     error.diagnostic.tables[0] === plan.table);
+});
+
+test("monthly catalog admission retries without substituting raw history", async () => {
+  const plan = fiveMinutePlan(input)!;
+  let checks = 0;
+  const states = await checkFiveMinuteViews([plan], async () => {
+    if (++checks === 1) throw new QueryWorkloadError("queue-full");
+    return { data: [[plan.definition, "ready"]] };
+  }, new AbortController().signal, true);
+  assert.equal(checks, 2);
+  assert.equal(states.get(plan.table), "ready");
 });
