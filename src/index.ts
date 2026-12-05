@@ -1,4 +1,4 @@
-import { checkFiveMinuteViews, combinedFiveMinuteSql, type FiveMinutePlan, type FiveMinuteViewState, fiveMinutePlan,
+import { readBoundedBase, checkFiveMinuteViews, combinedFiveMinuteSql, type FiveMinutePlan, type FiveMinuteViewState, fiveMinutePlan,
   HISTORIAN_RESPONSE_BUDGET_MS, readWithinHistorianBudget } from "./five-minute-history.js";
 import { mapHistoryRequests } from "./history-request-work.js";
 import { BackgroundCacheSeed } from "./background-cache-seed.js";
@@ -1133,6 +1133,8 @@ async function handleApiRequest(event: UnsEvents["apiGetEvent"], requestId: stri
       }
 
       let rolledResult: Awaited<ReturnType<typeof queryQuestDb>> | undefined;
+      let boundedBaseResult: Awaited<ReturnType<typeof readBoundedBase>>;
+      let baseOverLimit = false;
       const readyViews = new Set<string>();
       let viewStates = new Map<string, FiveMinuteViewState>();
       if (plans.length) {
@@ -1145,13 +1147,22 @@ async function handleApiRequest(event: UnsEvents["apiGetEvent"], requestId: stri
         const budget = historianBudget;
         const monthly = range.from && range.to && Date.parse(range.to) - Date.parse(range.from) >= 28 * 86_400_000 - 1;
         viewStates = await checkFiveMinuteViews(plans, (catalog, signal) => queryQuestDb(questdb, catalog, signal), budget, !!monthly,
-          readiness => logger.info({ component: "questdb-query-diagnostics", event: "history.view-readiness", requestId, ...readiness }));
+          readiness => logger.info({ component: "questdb-query-diagnostics", event: "history.view-readiness", requestId, ...readiness }),
+          async plan => {
+            const rowLimit = Math.min(600_000, questdb.maxScanRows);
+            boundedBaseResult = await readHistory([plan.table], "query", () => readWithinHistorianBudget(budget,
+              () => readBoundedBase(plan, rowLimit, statement => queryQuestDb(questdb, statement, budget))));
+            baseOverLimit = !boundedBaseResult;
+            logger.info({ component: "questdb-query-diagnostics", event: "history.bounded-base", requestId,
+              table: plan.table, rowLimit, outcome: baseOverLimit ? "wait-for-view" : "complete" });
+            return !baseOverLimit;
+          });
         for (const [table, state] of viewStates) if (state === "ready") readyViews.add(table);
         if (readyViews.size && !budget.aborted) {
           try {
-            rolledResult = await queryQuestDb(questdb, combinedFiveMinuteSql(plans, readyViews), budget);
+            rolledResult = await readHistory(tables, "query", () => queryQuestDb(questdb, combinedFiveMinuteSql(plans, readyViews), budget));
           } catch (error) {
-            if (error instanceof QueryWorkloadError) throw error;
+            if (baseOverLimit || error instanceof QueryWorkloadError) throw error;
             for (const table of readyViews) viewStates.set(table, "view-read-failed");
           }
         }
@@ -1160,7 +1171,7 @@ async function handleApiRequest(event: UnsEvents["apiGetEvent"], requestId: stri
         if (unselected.length) logger.info({ component: "questdb-query-diagnostics", event: "history.view-unavailable", requestId,
           views: unselected.map(([table, state]) => ({ table, state })) });
       }
-      const rawResult = rolledResult ?? await readHistory(tables, "query", () => {
+      const rawResult = boundedBaseResult ?? rolledResult ?? await readHistory(tables, "query", () => {
         const budget = historianBudget;
         return budget
           ? readWithinHistorianBudget(budget, () => queryQuestDb(questdb, sql, budget))
@@ -1193,7 +1204,7 @@ async function handleApiRequest(event: UnsEvents["apiGetEvent"], requestId: stri
         ...(rolledResult && plans.length === 1 ? { materializedView: plans[0]!.name } : {}),
         historyReads: tables.map(table => readyViews.has(table)
           ? { table, view: table + "_5m" }
-          : { table, view: null, reason: plans.length ? "no-usable-view" : "query-requires-base",
+          : { table, view: null, reason: boundedBaseResult ? "bounded-base-read" : plans.length ? "no-usable-view" : "query-requires-base",
               ...(viewStates.has(table) ? { viewState: viewStates.get(table) } : {}) }),
         ...(exportRange ? { exportWindow: "half-open" } : {}),
         table: tables.length === 1 ? tables[0] : null,

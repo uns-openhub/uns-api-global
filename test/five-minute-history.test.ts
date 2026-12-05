@@ -2,7 +2,7 @@ import { QueryWorkloadError } from "../src/query-diagnostics.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { setTimeout as delay } from "node:timers/promises";
-import { checkFiveMinuteViews, combinedFiveMinuteSql, fiveMinutePlan, readWithinHistorianBudget, sameFiveMinuteDefinition } from "../src/five-minute-history.js";
+import { checkFiveMinuteViews, combinedFiveMinuteSql, fiveMinutePlan, readBoundedBase, readWithinHistorianBudget, sameFiveMinuteDefinition } from "../src/five-minute-history.js";
 import { HistoryReadError, readHistory } from "../src/history-source-diagnostics.js";
 
 const input = { table:"readings", columns:new Set(["topic","fullTopic"]), clock:"time", unit:"uom",
@@ -114,4 +114,45 @@ test("monthly catalog admission retries without substituting raw history", async
   }, new AbortController().signal, true);
   assert.equal(checks, 2);
   assert.equal(states.get(plan.table), "ready");
+});
+
+test("bounded base read accepts the exact input limit and never exposes partial aggregates", async () => {
+  const plan = fiveMinutePlan(input)!;
+  const raw = { columns: [{ name: "value" }, { name: "boundedInputRows" }], count: 2 };
+  const query = async (sql: string) => {
+    assert.ok(sql.includes(plan.baseRows));
+    return { data: [[8, 2], [12345, 1]], raw };
+  };
+  assert.deepEqual(await readBoundedBase(plan, 3, query), {
+    data: [[8], [12345]], raw: { columns: [{ name: "value" }], count: 2 },
+  });
+  assert.equal(await readBoundedBase(plan, 2, async sql => {
+    assert.match(sql, /limit 3\) group by/i);
+    return query(sql);
+  }), undefined);
+  await assert.rejects(readBoundedBase(plan, 3, async () => ({ data: [[8, 2]], raw })));
+});
+
+test("only a verified single-source refresh lag tries base once; overflow resumes view checks", async () => {
+  const plan = fiveMinutePlan(input)!;
+  const states = ["wal-lag", "refresh-lag", "refresh-lag", "ready"];
+  let reads = 0;
+  const result = await checkFiveMinuteViews([plan], async () => ({ data: [[plan.definition, states.shift()]] }),
+    new AbortController().signal, true, undefined, async () => { reads++; return false; });
+  assert.equal(reads, 1);
+  assert.equal(result.get(plan.table), "ready");
+  const second = fiveMinutePlan({ ...input, table: "later" })!;
+  let checks = 0;
+  await checkFiveMinuteViews([plan, second], async sql => ({
+    data: [[sql === plan.catalog ? plan.definition : second.definition, checks++ < 2 ? "refresh-lag" : "ready"]],
+  }), new AbortController().signal, true, undefined, async () => assert.fail("multiple sources cannot use a partial base read"));
+});
+
+test("a disappeared view after overflow cannot fall through to unbounded base history", async () => {
+  const plan = fiveMinutePlan(input)!;
+  let checks = 0;
+  await assert.rejects(checkFiveMinuteViews([plan], async () => ({
+    data: checks++ ? [] : [[plan.definition, "refresh-lag"]],
+  }), new AbortController().signal, false, undefined, async () => false),
+  (e: unknown) => e instanceof HistoryReadError && e.diagnostic.code === "HISTORY_VIEW_REFRESHING");
 });

@@ -76,6 +76,29 @@ export function combinedFiveMinuteSql(plans: FiveMinutePlan[], ready: Set<string
     order by observed,source_name) group by ${first.bucket} order by 1`;
 }
 
+type HistoryResult = { data: unknown[]; raw: Record<string, unknown> };
+
+/** Aggregate and verify the input limit in one database snapshot, including null-valued rows. */
+export async function readBoundedBase(plan: FiveMinutePlan, rowLimit: number, query: (sql: string) => Promise<HistoryResult>) {
+  const sql = `select ${plan.projection}, count() as boundedInputRows
+    from (${plan.baseRows} limit ${rowLimit + 1}) group by ${plan.bucket} order by 1`;
+  const result = await query(sql);
+  const columns = result.raw["columns"];
+  if (!Array.isArray(columns) || columns.at(-1)?.name !== "boundedInputRows" ||
+      result.raw["count"] !== result.data.length) throw new QuestDbRequestError("response");
+  let matched = 0;
+  const data = [];
+  for (const row of result.data) {
+    if (!Array.isArray(row) || row.length !== columns.length) throw new QuestDbRequestError("response");
+    const count = row.at(-1);
+    if (!Number.isSafeInteger(count) || count < 1) throw new QuestDbRequestError("response");
+    matched += count;
+    if (matched > rowLimit) return undefined;
+    data.push(row.slice(0, -1));
+  }
+  return { data, raw: { ...result.raw, columns: columns.slice(0, -1) } };
+}
+
 export function sameFiveMinuteDefinition(actual: unknown, expected: string): boolean {
   const normalize = (sql: string) => sql.trim().replace(/\s+/g," ").replace(/\s*([(),])\s*/g,"$1").toLowerCase();
   return typeof actual === "string" && normalize(actual) === normalize(expected);
@@ -125,7 +148,8 @@ async function checkView(plan: FiveMinutePlan, query: ViewQuery, signal: AbortSi
 }
 
 /** Briefly wait for a valid view to catch up, without assuming that late rows only affect the newest bucket. */
-export async function checkFiveMinuteViews(plans: FiveMinutePlan[], query: ViewQuery, requestSignal: AbortSignal, waitForMonthlyView = false, report?: (readiness: ViewReadiness) => void) {
+export async function checkFiveMinuteViews(plans: FiveMinutePlan[], query: ViewQuery, requestSignal: AbortSignal, waitForMonthlyView = false, report?: (readiness: ViewReadiness) => void,
+  tryBoundedBase?: (plan: FiveMinutePlan) => Promise<boolean>) {
   const started = performance.now();
   const transitions: ViewProbe[] = [];
   const previous = new Map<string, FiveMinuteViewState>();
@@ -133,6 +157,8 @@ export async function checkFiveMinuteViews(plans: FiveMinutePlan[], query: ViewQ
   const signal = AbortSignal.any([requestSignal, AbortSignal.timeout(waitForMonthlyView ? MONTHLY_VIEW_CHECK_BUDGET_MS : VIEW_CHECK_BUDGET_MS)]);
   const states = new Map<string, FiveMinuteViewState>(plans.map(plan => [plan.table, "catalog-error"]));
   let pending = plans;
+  let baseAttempted = false;
+  let baseComplete = false;
   for (let attempt = 0; (waitForMonthlyView || attempt < MAX_VIEW_CHECKS) && pending.length && !signal.aborted; attempt++) {
     if (attempt > 0) {
       try { await delay(waitForMonthlyView ? Math.min(MONTHLY_MAX_RECHECK_MS, MONTHLY_FIRST_RECHECK_MS * attempt) : VIEW_RECHECK_DELAY_MS, undefined, { signal }); }
@@ -153,6 +179,11 @@ export async function checkFiveMinuteViews(plans: FiveMinutePlan[], query: ViewQ
         previous.set(plan.table, state);
       }
     }
+    if (!baseAttempted && !signal.aborted && tryBoundedBase && plans.length === 1 && states.get(plans[0]!.table) === "refresh-lag") {
+      baseAttempted = true;
+      baseComplete = await tryBoundedBase(plans[0]!);
+      if (baseComplete) break;
+    }
     if (![...states.values()].some(state => transientStates.has(state))) break;
     pending = pending.filter(plan => {
       const state = states.get(plan.table)!;
@@ -160,9 +191,9 @@ export async function checkFiveMinuteViews(plans: FiveMinutePlan[], query: ViewQ
     });
   }
   report?.({ attempts, elapsedMs: Math.round(performance.now() - started), transitions });
-  if (waitForMonthlyView && !requestSignal.aborted) {
+  if (!baseComplete && (waitForMonthlyView || baseAttempted) && !requestSignal.aborted) {
     if ([...states.values()].includes("queue-busy")) throw new QueryWorkloadError("queue-timeout");
-    const lagging = [...states].filter(([, state]) => transientStates.has(state)).map(([table]) => table);
+    const lagging = [...states].filter(([, state]) => baseAttempted ? state !== "ready" : transientStates.has(state)).map(([table]) => table);
     if (lagging.length) throw new HistoryReadError(503, "Five-minute history is refreshing.", {
       code: "HISTORY_VIEW_REFRESHING", scope: "source", phase: "query", tables: lagging,
       action: "Retry when the five-minute view has caught up.",
