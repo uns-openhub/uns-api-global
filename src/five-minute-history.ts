@@ -1,5 +1,5 @@
 import { setTimeout as delay } from "node:timers/promises";
-import { QuestDbRequestError } from "./history-source-diagnostics.js";
+import { HistoryReadError, QuestDbRequestError } from "./history-source-diagnostics.js";
 import { escapeLiteral, quoteIdentifier } from "./catchall-helpers.js";
 
 const STEP = 300_000;
@@ -105,25 +105,36 @@ async function checkView(plan: FiveMinutePlan, query: ViewQuery, signal: AbortSi
 }
 
 /** Briefly wait for a valid view to catch up, without assuming that late rows only affect the newest bucket. */
-export async function checkFiveMinuteViews(plans: FiveMinutePlan[], query: ViewQuery, requestSignal: AbortSignal) {
-  const signal = AbortSignal.any([requestSignal, AbortSignal.timeout(VIEW_CHECK_BUDGET_MS)]);
+export async function checkFiveMinuteViews(plans: FiveMinutePlan[], query: ViewQuery, requestSignal: AbortSignal, waitForMonthlyView = false) {
+  const signal = AbortSignal.any([requestSignal, AbortSignal.timeout(waitForMonthlyView ? 5_000 : VIEW_CHECK_BUDGET_MS)]);
   const states = new Map<string, FiveMinuteViewState>(plans.map(plan => [plan.table, "catalog-error"]));
   let pending = plans;
-  for (let attempt = 0; attempt < MAX_VIEW_CHECKS && pending.length && !signal.aborted; attempt++) {
+  for (let attempt = 0; attempt < (waitForMonthlyView ? 7 : MAX_VIEW_CHECKS) && pending.length && !signal.aborted; attempt++) {
     if (attempt > 0) {
-      try { await delay(VIEW_RECHECK_DELAY_MS, undefined, { signal }); }
+      try { await delay(waitForMonthlyView ? Math.min(1_000, VIEW_RECHECK_DELAY_MS * attempt) : VIEW_RECHECK_DELAY_MS, undefined, { signal }); }
       catch (error) { if (signal.aborted) break; throw error; }
     }
     // Earlier ready answers may have aged while another table caught up.
-    for (const plan of pending) states.set(plan.table, "catalog-error");
+    for (const plan of pending) {
+      if (states.get(plan.table) === "ready") states.set(plan.table, "catalog-error");
+    }
     for (const plan of pending) {
       if (signal.aborted) break;
-      states.set(plan.table, await checkView(plan, query, signal));
+      const state = await checkView(plan, query, signal);
+      if (signal.aborted && transientStates.has(states.get(plan.table)!)) break;
+      states.set(plan.table, state);
     }
     if (![...states.values()].some(state => transientStates.has(state))) break;
     pending = pending.filter(plan => {
       const state = states.get(plan.table)!;
       return state === "ready" || transientStates.has(state);
+    });
+  }
+  if (waitForMonthlyView && !requestSignal.aborted) {
+    const lagging = [...states].filter(([, state]) => transientStates.has(state)).map(([table]) => table);
+    if (lagging.length) throw new HistoryReadError(503, "Five-minute history is refreshing.", {
+      code: "HISTORY_VIEW_REFRESHING", scope: "source", phase: "query", tables: lagging,
+      action: "Retry when the five-minute view has caught up.",
     });
   }
   return states;

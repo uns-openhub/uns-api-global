@@ -76,3 +76,23 @@ test("a bounded fallback fails with a structured database timeout and prevents l
   await assert.rejects(read(), expected);
   assert.equal(calls, 1);
 });
+
+test("monthly history waits beyond the short-window probes and uses the refreshed view", async () => {
+  const plan = fiveMinutePlan(input)!;
+  let checks = 0;
+  const states = await checkFiveMinuteViews([plan], async () => ({
+    data: [[plan.definition, ++checks < 4 ? "refresh-lag" : "ready"]],
+  }), new AbortController().signal, true);
+  assert.equal(checks, 4);
+  assert.equal(states.get(plan.table), "ready");
+});
+
+test("persistent monthly refresh lag identifies the source before raw fallback", async () => {
+  const plan = fiveMinutePlan(input)!;
+  await assert.rejects(checkFiveMinuteViews([plan], async () => ({
+    data: [[plan.definition, "refresh-lag"]],
+  }), new AbortController().signal, true), (error: unknown) =>
+    error instanceof HistoryReadError && error.status === 503 &&
+    error.diagnostic.code === "HISTORY_VIEW_REFRESHING" &&
+    error.diagnostic.tables[0] === plan.table);
+});
