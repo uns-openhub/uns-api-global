@@ -81,9 +81,16 @@ test("a bounded fallback fails with a structured database timeout and prevents l
 test("monthly history waits beyond the short-window probes and uses the refreshed view", async () => {
   const plan = fiveMinutePlan(input)!;
   let checks = 0;
+  const reports: unknown[] = [];
   const states = await checkFiveMinuteViews([plan], async () => ({
-    data: [[plan.definition, ++checks < 4 ? "refresh-lag" : "ready"]],
-  }), new AbortController().signal, true);
+    data: [[plan.definition, ["refresh-lag", "refresh-lag", "wal-lag", "ready"][checks++]]],
+  }), new AbortController().signal, true, ({ attempts, elapsedMs, transitions }) => {
+    assert.ok(elapsedMs >= transitions.at(-1)!.elapsedMs);
+    reports.push({ attempts, transitions: transitions.map(({ table, state, attempt }) => [table, state, attempt]) });
+  });
+  assert.deepEqual(reports, [{ attempts: 4, transitions: [
+    ["readings", "refresh-lag", 1], ["readings", "wal-lag", 3], ["readings", "ready", 4],
+  ] }]);
   assert.equal(checks, 4);
   assert.equal(states.get(plan.table), "ready");
 });
