@@ -1215,7 +1215,8 @@ async function handleApiRequest(event: UnsEvents["apiGetEvent"], requestId: stri
           historianBudget = AbortSignal.any([historyCancellation.signal, deadline]);
         }
         const budget = historianBudget;
-        viewStates = await checkFiveMinuteViews(plans, (catalog, signal) => queryQuestDb(questdb, catalog, signal), budget);
+        const monthly = range.from && range.to && Date.parse(range.to) - Date.parse(range.from) >= 28 * 86_400_000 - 1;
+        viewStates = await checkFiveMinuteViews(plans, (catalog, signal) => queryQuestDb(questdb, catalog, signal), budget, !!monthly);
         for (const [table, state] of viewStates) if (state === "ready") readyViews.add(table);
         if (readyViews.size && !budget.aborted) {
           try {
