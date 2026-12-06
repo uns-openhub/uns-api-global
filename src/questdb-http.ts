@@ -38,6 +38,7 @@ export function queryQuestDbHttp(
   sql: string,
   purpose: string,
   signal?: AbortSignal,
+  onDispatch?: () => void,
 ): Promise<{ data: unknown[]; raw: Record<string, unknown> }> {
   // Do not compact whitespace inside SQL literals; it changes exact topic matching.
   const query = sql.trim();
@@ -61,6 +62,7 @@ export function queryQuestDbHttp(
         url.searchParams.set("query", query);
         url.searchParams.set("timings", "true");
         url.searchParams.set("count", "true");
+        onDispatch?.();
         const response = await fetch(url, {
           method: "GET",
           headers: {
