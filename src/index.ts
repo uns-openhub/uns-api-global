@@ -1134,7 +1134,7 @@ async function handleApiRequest(event: UnsEvents["apiGetEvent"], requestId: stri
 
       let rolledResult: Awaited<ReturnType<typeof queryQuestDb>> | undefined;
       let boundedBaseResult: Awaited<ReturnType<typeof readBoundedBase>>;
-      let baseOverLimit = false;
+      let boundedBaseAttempted = false;
       const readyViews = new Set<string>();
       let viewStates = new Map<string, FiveMinuteViewState>();
       if (plans.length) {
@@ -1148,21 +1148,30 @@ async function handleApiRequest(event: UnsEvents["apiGetEvent"], requestId: stri
         const monthly = range.from && range.to && Date.parse(range.to) - Date.parse(range.from) >= 28 * 86_400_000 - 1;
         viewStates = await checkFiveMinuteViews(plans, (catalog, signal) => queryQuestDb(questdb, catalog, signal), budget, !!monthly,
           readiness => logger.info({ component: "questdb-query-diagnostics", event: "history.view-readiness", requestId, ...readiness }),
-          async plan => {
+          async (plan, signal, parallel) => {
+            boundedBaseAttempted = true;
             const rowLimit = Math.min(600_000, questdb.maxScanRows);
-            boundedBaseResult = await readHistory([plan.table], "query", () => readWithinHistorianBudget(budget,
-              () => readBoundedBase(plan, rowLimit, statement => queryQuestDb(questdb, statement, budget))));
-            baseOverLimit = !boundedBaseResult;
-            logger.info({ component: "questdb-query-diagnostics", event: "history.bounded-base", requestId,
-              table: plan.table, rowLimit, outcome: baseOverLimit ? "wait-for-view" : "complete" });
-            return !baseOverLimit;
-          });
+            const started = performance.now();
+            let outcome = "failed";
+            try {
+              const result = await readHistory([plan.table], "query", () => readWithinHistorianBudget(signal,
+                () => readBoundedBase(plan, rowLimit, statement => queryQuestDb(questdb, statement, signal))));
+              signal.throwIfAborted();
+              boundedBaseResult = result;
+              outcome = result ? "complete" : "wait-for-view";
+              return !!result;
+            } finally {
+              logger.info({ component: "questdb-query-diagnostics", event: "history.bounded-base", requestId,
+                table: plan.table, rowLimit, mode: parallel ? "parallel" : "sequential",
+                outcome: signal.aborted ? "cancelled" : outcome, elapsedMs: Math.round(performance.now() - started) });
+            }
+          }, () => queryDiagnostics.availableSlots);
         for (const [table, state] of viewStates) if (state === "ready") readyViews.add(table);
-        if (readyViews.size && !budget.aborted) {
+        if (!boundedBaseResult && readyViews.size && !budget.aborted) {
           try {
             rolledResult = await readHistory(tables, "query", () => queryQuestDb(questdb, combinedFiveMinuteSql(plans, readyViews), budget));
           } catch (error) {
-            if (baseOverLimit || error instanceof QueryWorkloadError) throw error;
+            if (boundedBaseAttempted || error instanceof QueryWorkloadError) throw error;
             for (const table of readyViews) viewStates.set(table, "view-read-failed");
           }
         }

@@ -172,3 +172,46 @@ test("a disappeared view after overflow cannot fall through to unbounded base hi
   }), new AbortController().signal, false, undefined, async () => false),
   (e: unknown) => e instanceof HistoryReadError && e.diagnostic.code === "HISTORY_VIEW_REFRESHING");
 });
+
+for (const monthly of [false, true]) {
+  test(`refresh polls alongside the bounded read only with two free slots (monthly=${monthly})`, async () => {
+    const plan = fiveMinutePlan(input)!;
+    for (const free of [1, 2]) {
+      let calls = 0;
+      let baseFinished = false;
+      let baseSignal: AbortSignal | undefined;
+      const states = await checkFiveMinuteViews([plan], async () => {
+        if (++calls === 2) assert.equal(baseFinished, free === 1);
+        return { data: [[plan.definition, calls === 1 ? "refresh-lag" : "ready"]] };
+      }, new AbortController().signal, monthly, undefined, async (_, signal, parallel) => {
+        assert.equal(parallel, free === 2);
+        baseSignal = signal;
+        await delay(parallel ? 5000 : 20, undefined, { signal });
+        baseFinished = true;
+        return false;
+      }, () => free);
+      assert.equal(states.get(plan.table), "ready");
+      assert.equal(baseSignal?.aborted, true);
+      assert.equal(baseFinished, free === 1);
+    }
+  });
+}
+
+test("bounded base can win while a speculative catalog query is in flight", async () => {
+  const plan = fiveMinutePlan(input)!;
+  let finishBase!: (complete: boolean) => void;
+  let checks = 0;
+  let pollSignal: AbortSignal | undefined;
+  const states = await checkFiveMinuteViews([plan], async (_, signal) => {
+    if (++checks === 2) {
+      pollSignal = signal;
+      finishBase(true);
+      await delay(5000, undefined, { signal });
+    }
+    return { data: [[plan.definition, "refresh-lag"]] };
+  }, new AbortController().signal, true, undefined, () =>
+    new Promise(resolve => { finishBase = resolve; }), () => 2);
+  assert.equal(pollSignal?.aborted, true);
+  assert.equal(states.get(plan.table), "refresh-lag");
+  assert.equal(checks, 2);
+});

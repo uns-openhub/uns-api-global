@@ -309,6 +309,10 @@ export class QueryDiagnostics {
       recent: this.recent.map((record) => ({ ...record })),
     };
   }
+  get availableSlots(): number {
+    return this.options.maxConcurrent - this.active;
+  }
+
   private acquire(admission: Admission, signal?: AbortSignal): Promise<void> {
     if (signal?.aborted)
       return Promise.reject(new QueryWorkloadError("cancelled"));
