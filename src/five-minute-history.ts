@@ -78,8 +78,12 @@ export function combinedFiveMinuteSql(plans: FiveMinutePlan[], ready: Set<string
 
 type HistoryResult = { data: unknown[]; raw: Record<string, unknown> };
 
-/** Aggregate and verify the input limit in one database snapshot, including null-valued rows. */
+/** Skip aggregation if the first row beyond the limit already exists. */
 export async function readBoundedBase(plan: FiveMinutePlan, rowLimit: number, query: (sql: string) => Promise<HistoryResult>) {
+  const overflow = await query(`select 1 as overflowRow from (${plan.baseRows}) limit ${rowLimit},${rowLimit + 1}`);
+  if (overflow.data.length > 0) return undefined;
+
+  // New rows can arrive after the probe. Enforce the limit in the aggregate's own snapshot too.
   const sql = `select ${plan.projection}, count() as boundedInputRows
     from (${plan.baseRows} limit ${rowLimit + 1}) group by ${plan.bucket} order by 1`;
   const result = await query(sql);
@@ -114,6 +118,8 @@ const MAX_VIEW_CHECKS = 3;
 const MONTHLY_VIEW_CHECK_BUDGET_MS = 5_000;
 const MONTHLY_FIRST_RECHECK_MS = 75;
 const MONTHLY_MAX_RECHECK_MS = 250;
+const REFRESH_LAG_RECHECK_MS = 115;
+const FAST_RECHECK_WINDOW_MS = 1_500;
 
 interface ViewProbe {
   table: string;
@@ -156,14 +162,23 @@ export async function checkFiveMinuteViews(plans: FiveMinutePlan[], query: ViewQ
   let attempts = 0;
   const signal = AbortSignal.any([requestSignal, AbortSignal.timeout(waitForMonthlyView ? MONTHLY_VIEW_CHECK_BUDGET_MS : VIEW_CHECK_BUDGET_MS)]);
   const states = new Map<string, FiveMinuteViewState>(plans.map(plan => [plan.table, "catalog-error"]));
+  let lastCheckStarted = started;
   let pending = plans;
   let baseAttempted = false;
   let baseComplete = false;
   for (let attempt = 0; (waitForMonthlyView || attempt < MAX_VIEW_CHECKS) && pending.length && !signal.aborted; attempt++) {
     if (attempt > 0) {
-      try { await delay(waitForMonthlyView ? Math.min(MONTHLY_MAX_RECHECK_MS, MONTHLY_FIRST_RECHECK_MS * attempt) : VIEW_RECHECK_DELAY_MS, undefined, { signal }); }
+      let waitMs = waitForMonthlyView ? Math.min(MONTHLY_MAX_RECHECK_MS, MONTHLY_FIRST_RECHECK_MS * attempt) : VIEW_RECHECK_DELAY_MS;
+      if (baseAttempted && states.get(plans[0]!.table) === "refresh-lag") {
+        const now = performance.now();
+        const interval = now - started < FAST_RECHECK_WINDOW_MS ? REFRESH_LAG_RECHECK_MS : MONTHLY_MAX_RECHECK_MS;
+        // A slow overflow probe has already spent part (or all) of this interval.
+        waitMs = Math.max(0, interval - (now - lastCheckStarted));
+      }
+      try { await delay(waitMs, undefined, { signal }); }
       catch (error) { if (signal.aborted) break; throw error; }
     }
+    lastCheckStarted = performance.now();
     // Earlier ready answers may have aged while another table caught up.
     for (const plan of pending) {
       if (states.get(plan.table) === "ready") states.set(plan.table, "catalog-error");
