@@ -225,3 +225,11 @@ records216 tests/typecheck/build, actual local interval-only bug/fix and restore
 Runtime state. Two OS processes verify the compiled limiter against a synthetic
 HTTP sink; `node scripts/test-query-budget-processes.mjs` runs after build.
 Production replica capacity and old-binary auth compatibility remain rollout gates.
+
+For single-topic history reads, `http.completed.historyStagesMs` records elapsed
+milliseconds for bearer verification and token status (`authentication`), data
+source and topic permissions (`topicAccess`), mapping lookup including any cache
+refresh (`tableMapping`), and shaping, size checking and serializing the response
+through Express (`responsePreparation`). Only stages entered by the request appear.
+These request-local durations include time waiting on dependencies. QuestDB reads,
+view-readiness waits and transport to the client have separate timings.

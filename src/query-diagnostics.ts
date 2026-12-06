@@ -16,7 +16,9 @@ const priority: Record<Workload, number> = {
 };
 type Admission = { workload: Workload };
 type Recovery = Admission & { lookupId: string };
+type HistoryStage = "authentication" | "topicAccess" | "tableMapping" | "responsePreparation";
 type Context = {
+  historyStagesMs?: Partial<Record<HistoryStage, number>>;
   requestId: string;
   operation: string;
   workload: Workload;
@@ -204,6 +206,17 @@ export class QueryDiagnostics {
     const context = this.storage.getStore();
     if (context) context[outcome] += count;
   }
+  async measureHistoryStage<T>(stage: HistoryStage, run: () => T | Promise<T>): Promise<T> {
+    const context = this.storage.getStore();
+    if (context?.operation !== "history") return run();
+    const startedAt = performance.now();
+    try {
+      return await run();
+    } finally {
+      const stages = context.historyStagesMs ??= {};
+      stages[stage] = (stages[stage] ?? 0) + (performance.now() - startedAt);
+    }
+  }
   finishRequest(status: number): void {
     const context = this.storage.getStore();
     if (!context) return;
@@ -214,6 +227,7 @@ export class QueryDiagnostics {
       caller: context.caller,
       status,
       durationMs: Math.round(performance.now() - context.startedAt),
+      ...(context.historyStagesMs && { historyStagesMs: context.historyStagesMs }),
       queries: context.queries,
       coalesced: context.coalesced,
       rejected: context.rejected,

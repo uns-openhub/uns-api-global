@@ -963,7 +963,8 @@ async function handleApiRequest(event: UnsEvents["apiGetEvent"], requestId: stri
 
     const bearer = extractBearerToken(req?.headers?.["authorization"]);
     if (!bearer) throw new HttpError(401, "Missing Authorization header");
-    const authenticatedClaims = await authorizeBearer(bearer,token=>verifyTokenClaims(token,catchAllAuth),authorizationStatus,catchAllAuth);
+    const authenticatedClaims = await queryDiagnostics.measureHistoryStage("authentication", () =>
+      authorizeBearer(bearer, token => verifyTokenClaims(token, catchAllAuth), authorizationStatus, catchAllAuth));
     queryDiagnostics.authenticate(authenticatedClaims);
     verifiedRequestClaims.set(req, authenticatedClaims);
 
@@ -987,17 +988,20 @@ async function handleApiRequest(event: UnsEvents["apiGetEvent"], requestId: stri
     if (!topic) {
       throw new HttpError(400, "Missing required query param: topic");
     }
-    if (!isHistoryAllowed(dataSources, topic)) {
-      throw new HttpError(403, `Topic '${topic}' is not configured for history queries in dataSources.`);
-    }
-    await validateCatchAllAccess(req, topic, catchAllAuth);
+    await queryDiagnostics.measureHistoryStage("topicAccess", async () => {
+      if (!isHistoryAllowed(dataSources, topic)) {
+        throw new HttpError(403, `Topic '${topic}' is not configured for history queries in dataSources.`);
+      }
+      await validateCatchAllAccess(req, topic, catchAllAuth);
+    });
 
     const tableFromQuery = sanitizeTable(String(query?.["table"] ?? ""));
     const tableFromDataSource = resolveTablePrefix(dataSources, topic);
-    const mappings = await resolveHistoryFromController(topic, {
-      controllerGraphqlUrl, tokenProvider: controllerTokenProvider,
+    const { mappings, candidateTables } = await queryDiagnostics.measureHistoryStage("tableMapping", async () => {
+      const mappings = await resolveHistoryFromController(topic, { controllerGraphqlUrl, tokenProvider: controllerTokenProvider });
+      const candidateTables = tableFromQuery || tableFromDataSource ? [tableFromQuery || tableFromDataSource!] : validateHistoryMappings(mappings);
+      return { mappings, candidateTables };
     });
-    const candidateTables = tableFromQuery || tableFromDataSource ? [tableFromQuery || tableFromDataSource!] : validateHistoryMappings(mappings);
     if (!candidateTables.length) {
       throw new HttpError(
         400,
@@ -1186,76 +1190,78 @@ async function handleApiRequest(event: UnsEvents["apiGetEvent"], requestId: stri
           ? readWithinHistorianBudget(budget, () => queryQuestDb(questdb, sql, budget))
           : queryQuestDb(questdb, sql, historyCancellation?.signal);
       });
-      const result = sampling.mode === "bucketed" && sampling.transform === "delta"
-        ? buildBoundaryCounterDeltaResponse(
-            rawResult,
-            sql,
-            range,
-            temporal,
-            sampling.metricColumn,
-            sampling.unitColumn,
-            sampling.bucketMs,
-            sampling.counterResetPolicy ?? DEFAULT_COUNTER_RESET_POLICY,
-            requestedMetricColumn,
-          )
-        : rawResult;
-      const scanRowCount = extractScanRowCount(result.raw);
-      if (scanRowCount !== null && scanRowCount > questdb.maxScanRows) {
-        throw new HttpError(
-          413,
-          `Query scan cost exceeded maxScanRows (${questdb.maxScanRows}). Narrow path/time-range or reduce requested scope.`,
-        );
-      }
+      await queryDiagnostics.measureHistoryStage("responsePreparation", () => {
+        const result = sampling.mode === "bucketed" && sampling.transform === "delta"
+          ? buildBoundaryCounterDeltaResponse(
+              rawResult,
+              sql,
+              range,
+              temporal,
+              sampling.metricColumn,
+              sampling.unitColumn,
+              sampling.bucketMs,
+              sampling.counterResetPolicy ?? DEFAULT_COUNTER_RESET_POLICY,
+              requestedMetricColumn,
+            )
+          : rawResult;
+        const scanRowCount = extractScanRowCount(result.raw);
+        if (scanRowCount !== null && scanRowCount > questdb.maxScanRows) {
+          throw new HttpError(
+            413,
+            `Query scan cost exceeded maxScanRows (${questdb.maxScanRows}). Narrow path/time-range or reduce requested scope.`,
+          );
+        }
 
-      const exportPage = exportRange ? completeRawExportPage(result, limit) : null;
-      const stats = {
-        ...(sampling.mode === "bucketed" && transform === "raw" && toBoolean(query?.["envelope"]) ? { envelope: true } : {}),
-        ...(rolledResult && plans.length === 1 ? { materializedView: plans[0]!.name } : {}),
-        historyReads: tables.map(table => readyViews.has(table)
-          ? { table, view: table + "_5m" }
-          : { table, view: null, reason: boundedBaseResult ? "bounded-base-read" : plans.length ? "no-usable-view" : "query-requires-base",
-              ...(viewStates.has(table) ? { viewState: viewStates.get(table) } : {}) }),
-        ...(exportRange ? { exportWindow: "half-open" } : {}),
-        table: tables.length === 1 ? tables[0] : null,
-        history: historySourceMetadata(tables, mappings, missingTables),
-        limit,
-        from: range.from,
-        to: range.to,
-        summaryOnly,
-        transform,
-        counterResetPolicy: transform === "delta" ? counterResetPolicy : undefined,
-        timeFieldRequested: timeField,
-        timeFieldResolved: temporal.mode,
-        timeFromColumn: temporal.fromColumn,
-        timeToColumn: temporal.toColumn,
-        dedupeRequested,
-        dedupeApplied,
-        note: range.note,
-        rowCount: exportPage ? exportPage.data.length : result.data?.length ?? 0,
-        scanRowCount,
-        sampling: sampling.mode === "bucketed"
-          ? { ...sampling, returnedPoints: result.data?.length ?? 0 }
-          : sampling,
-      };
+        const exportPage = exportRange ? completeRawExportPage(result, limit) : null;
+        const stats = {
+          ...(sampling.mode === "bucketed" && transform === "raw" && toBoolean(query?.["envelope"]) ? { envelope: true } : {}),
+          ...(rolledResult && plans.length === 1 ? { materializedView: plans[0]!.name } : {}),
+          historyReads: tables.map(table => readyViews.has(table)
+            ? { table, view: table + "_5m" }
+            : { table, view: null, reason: boundedBaseResult ? "bounded-base-read" : plans.length ? "no-usable-view" : "query-requires-base",
+                ...(viewStates.has(table) ? { viewState: viewStates.get(table) } : {}) }),
+          ...(exportRange ? { exportWindow: "half-open" } : {}),
+          table: tables.length === 1 ? tables[0] : null,
+          history: historySourceMetadata(tables, mappings, missingTables),
+          limit,
+          from: range.from,
+          to: range.to,
+          summaryOnly,
+          transform,
+          counterResetPolicy: transform === "delta" ? counterResetPolicy : undefined,
+          timeFieldRequested: timeField,
+          timeFieldResolved: temporal.mode,
+          timeFromColumn: temporal.fromColumn,
+          timeToColumn: temporal.toColumn,
+          dedupeRequested,
+          dedupeApplied,
+          note: range.note,
+          rowCount: exportPage ? exportPage.data.length : result.data?.length ?? 0,
+          scanRowCount,
+          sampling: sampling.mode === "bucketed"
+            ? { ...sampling, returnedPoints: result.data?.length ?? 0 }
+            : sampling,
+        };
 
-      const payload = summaryOnly
-        ? {
-            data: result.data,
-            stats: { ...stats, raw: result.raw },
-          }
-        : {
-            data: exportPage ? exportPage.data : result.data,
-            stats: { ...stats, raw: result.raw, truncated: exportPage ? exportPage.truncated : sampling.mode === "raw" && (result.data?.length ?? 0) >= limit },
-          };
-      const payloadBytes = Buffer.byteLength(JSON.stringify(payload), "utf8");
-      if (payloadBytes > questdb.maxResponseBytes) {
-        throw new HttpError(
-          413,
-          `Response exceeds maxResponseBytes (${questdb.maxResponseBytes}). Reduce limit or narrow the time-range.`,
-        );
-      }
+        const payload = summaryOnly
+          ? {
+              data: result.data,
+              stats: { ...stats, raw: result.raw },
+            }
+          : {
+              data: exportPage ? exportPage.data : result.data,
+              stats: { ...stats, raw: result.raw, truncated: exportPage ? exportPage.truncated : sampling.mode === "raw" && (result.data?.length ?? 0) >= limit },
+            };
+        const payloadBytes = Buffer.byteLength(JSON.stringify(payload), "utf8");
+        if (payloadBytes > questdb.maxResponseBytes) {
+          throw new HttpError(
+            413,
+            `Response exceeds maxResponseBytes (${questdb.maxResponseBytes}). Reduce limit or narrow the time-range.`,
+          );
+        }
 
-      res.status(200).json(payload);
+        res.status(200).json(payload);
+      });
     });
   } catch (error) {
     if (historyCancellation?.signal.aborted || res.destroyed) return;
