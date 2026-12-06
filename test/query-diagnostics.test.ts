@@ -40,6 +40,30 @@ function deferred() {
   return { promise, resolve };
 }
 
+test("history stage timings stay request-local and include a failed check", async () => {
+  const { diagnostics, events } = fixture();
+  const gate = deferred();
+  const failed = diagnostics.runRequest("denied", "history", async () => {
+    await assert.rejects(diagnostics.measureHistoryStage("topicAccess", async () => {
+      await gate.promise;
+      throw new Error("forbidden");
+    }), /forbidden/);
+    diagnostics.finishRequest(403);
+  });
+  await diagnostics.runRequest("allowed", "history", async () => {
+    assert.equal(await diagnostics.measureHistoryStage("responsePreparation", () => 42), 42);
+    diagnostics.finishRequest(200);
+  });
+  gate.resolve();
+  await failed;
+  for (const [id, stage] of [["denied", "topicAccess"], ["allowed", "responsePreparation"]] as const) {
+    const record = events.find(e => e.requestId === id && e.event === "http.completed");
+    const timings = record?.historyStagesMs as Record<string, number>;
+    assert.deepEqual(Object.keys(timings), [stage]);
+    assert.ok(Number.isFinite(timings[stage]) && timings[stage]! >= 0);
+  }
+});
+
 test("history overtakes queued cache recovery without extra slots; FIFO within each workload", async () => {
   const { diagnostics } = fixture({ maxConcurrent: 1, maxQueued: 8 });
   const hold = deferred(),
