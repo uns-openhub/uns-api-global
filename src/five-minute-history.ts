@@ -27,20 +27,21 @@ export function fiveMinutePlan(input: PlanInput) {
   const definition = `select ${fields.join(",")} from ${table} sample by 5m`;
   const literal = escapeLiteral(name);
   const catalog = `select m.view_sql, case
-    when m.view_status='valid' and m.refresh_limit=0
-      and m.refresh_base_table_txn=m.base_table_txn and m.refresh_base_table_txn>=0
-      and v.ttlValue=0 and b.ttlValue=0 and b.designatedTimestamp=${escapeLiteral(clock)}
-      and not w.suspended and w.writerTxn=w.sequencerTxn then 'ready'
-    when w.suspended then 'wal-suspended'
+    when w.suspended or bw.suspended then 'wal-suspended'
     when m.refresh_limit<>0 or v.ttlValue<>0 or b.ttlValue<>0 or b.designatedTimestamp<>${escapeLiteral(clock)} then 'incompatible'
     when m.view_status='refreshing' then 'refreshing'
-    when m.view_status='valid' and (m.refresh_base_table_txn<>m.base_table_txn or m.refresh_base_table_txn<0) then 'refresh-lag'
     when m.view_status='valid' and w.writerTxn<>w.sequencerTxn then 'wal-lag'
+    when m.view_status='valid' and m.refresh_base_table_txn=m.base_table_txn
+      and m.refresh_base_table_txn>=bw.sequencerTxn and m.refresh_base_table_txn>=0 then 'ready'
+    when m.view_status='valid' then 'refresh-lag'
     else 'unavailable'
-    end as eligibility from materialized_views() m
+    end as eligibility, b.id as base_id, v.id as view_id, bw.sequencerTxn as base_committed,
+    bw.writerTxn as base_applied, m.refresh_base_table_txn as refreshed
+    from materialized_views() m
     join tables() v on m.view_name=v.table_name
     join tables() b on m.base_table_name=b.table_name
     join wal_tables() w on m.view_name=w.name
+    join wal_tables() bw on m.base_table_name=bw.name
     where m.view_name=${literal} and m.base_table_name=${escapeLiteral(table)}`;
   const where = input.pathPredicates.join(" AND ");
   const boundary = escapeLiteral(new Date(edge).toISOString());
@@ -136,13 +137,29 @@ export const HISTORIAN_RESPONSE_BUDGET_MS = 10_000;
 
 type ViewQuery = (sql: string, signal: AbortSignal) => Promise<{ data: unknown[] }>;
 
-async function checkView(plan: FiveMinutePlan, query: ViewQuery, signal: AbortSignal): Promise<FiveMinuteViewState> {
+type TransactionTarget = { baseId: number; viewId: number; txn: number };
+
+async function checkView(plan: FiveMinutePlan, query: ViewQuery, signal: AbortSignal, targets: Map<string, TransactionTarget>): Promise<FiveMinuteViewState> {
   try {
     const { data } = await query(plan.catalog, signal);
     const row = data[0];
     if (!Array.isArray(row)) return "missing-metadata";
     if (!sameFiveMinuteDefinition(row[0], plan.definition)) return "definition-mismatch";
     const state = catalogStates.find(candidate => candidate === row[1]);
+    const [, , baseId, viewId, committed, applied, refreshed] = row;
+    if ([baseId, viewId, committed, applied].every(value => Number.isSafeInteger(value) && value >= 0)) {
+      let target = targets.get(plan.table);
+      if (!target || target.baseId !== baseId || target.viewId !== viewId) {
+        // A recreated table or view starts a new transaction history.
+        target = { baseId, viewId, txn: committed };
+        targets.set(plan.table, target);
+      }
+      if (state === "refresh-lag") {
+        // The raw fallback also needs the writes acknowledged before this request.
+        if (applied < target.txn) return "wal-lag";
+        if (Number.isSafeInteger(refreshed) && refreshed >= target.txn) return "ready";
+      }
+    }
     return state ?? "unavailable";
   } catch (error) {
     if (signal.aborted) return "catalog-error";
@@ -168,6 +185,7 @@ export async function checkFiveMinuteViews(plans: FiveMinutePlan[], query: ViewQ
   const signal = AbortSignal.any([workSignal, deadline]);
   const states = new Map<string, FiveMinuteViewState>(plans.map(plan => [plan.table, "catalog-error"]));
   let lastCheckStarted = started;
+  const targets = new Map<string, TransactionTarget>();
   let pending = plans;
   let baseAttempted = false;
   let baseComplete = false;
@@ -196,7 +214,7 @@ export async function checkFiveMinuteViews(plans: FiveMinutePlan[], query: ViewQ
       }
       for (const plan of pending) {
         if (signal.aborted) break;
-        const state = await checkView(plan, query, signal);
+        const state = await checkView(plan, query, signal, targets);
         if (signal.aborted) break;
         states.set(plan.table, state);
         if (report && previous.get(plan.table) !== state) {

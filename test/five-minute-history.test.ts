@@ -2,7 +2,7 @@ import { QueryWorkloadError } from "../src/query-diagnostics.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { setTimeout as delay } from "node:timers/promises";
-import { checkFiveMinuteViews, combinedFiveMinuteSql, fiveMinutePlan, readBoundedBase, readWithinHistorianBudget, sameFiveMinuteDefinition } from "../src/five-minute-history.js";
+import { type FiveMinuteViewState, checkFiveMinuteViews, combinedFiveMinuteSql, fiveMinutePlan, readBoundedBase, readWithinHistorianBudget, sameFiveMinuteDefinition } from "../src/five-minute-history.js";
 import { HistoryReadError, readHistory } from "../src/history-source-diagnostics.js";
 
 const input = { table:"readings", columns:new Set(["topic","fullTopic"]), clock:"time", unit:"uom",
@@ -50,6 +50,35 @@ test("rechecks a lagging view and discards a previously ready view that has sinc
   }, new AbortController().signal);
   assert.deepEqual([...states.entries()], [["readings", "wal-lag"], ["second", "ready"]]);
   assert.equal(calls.get("readings"), 3);
+});
+
+test("holds the first committed transaction while later writes arrive", async () => {
+  const plan = fiveMinutePlan(input)!;
+  const rows = [
+    ["refresh-lag", 11, 12, 100, 99, 99],  // acknowledged, not yet readable from the base
+    ["refresh-lag", 11, 12, 102, 102, 99],
+    ["wal-lag", 11, 12, 104, 104, 100],    // the view WAL still has pending work
+    ["refresh-lag", 11, 12, 108, 108, 102],
+  ];
+  const seen: FiveMinuteViewState[] = [];
+  const result = await checkFiveMinuteViews([plan], async () => ({ data: [[plan.definition, ...rows.shift()!]] }),
+    new AbortController().signal, true, report => seen.push(...report.transitions.map(t => t.state)));
+  assert.deepEqual(seen, ["wal-lag", "refresh-lag", "wal-lag", "ready"]);
+  assert.equal(result.get(plan.table), "ready");
+});
+
+test("recreated view cannot reuse an earlier transaction target", async () => {
+  const plan = fiveMinutePlan(input)!;
+  const rows = [
+    ["refresh-lag", 11, 12, 100, 100, 99],
+    ["refresh-lag", 11, 13, 110, 110, 100],
+    ["refresh-lag", 11, 13, 120, 120, 110],
+  ];
+  let count = 0;
+  const result = await checkFiveMinuteViews([plan], async () => ({ data: [[plan.definition, ...rows[count++]!]] }),
+    new AbortController().signal, true);
+  assert.equal(count, 3);
+  assert.equal(result.get(plan.table), "ready");
 });
 
 test("never waits for an incompatible or missing view", async () => {
