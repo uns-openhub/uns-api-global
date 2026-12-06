@@ -120,6 +120,7 @@ const MONTHLY_VIEW_CHECK_BUDGET_MS = 5_000;
 const MONTHLY_FIRST_RECHECK_MS = 75;
 const MONTHLY_MAX_RECHECK_MS = 250;
 const REFRESH_LAG_RECHECK_MS = 115;
+const PARALLEL_VIEW_RECHECK_MS = 40;
 const FAST_RECHECK_WINDOW_MS = 1_500;
 
 interface ViewProbe {
@@ -196,9 +197,16 @@ export async function checkFiveMinuteViews(plans: FiveMinutePlan[], query: ViewQ
     for (let attempt = 0; (waitForMonthlyView || attempt < MAX_VIEW_CHECKS) && pending.length && !signal.aborted; attempt++) {
       if (attempt > 0) {
         let waitMs = waitForMonthlyView ? Math.min(MONTHLY_MAX_RECHECK_MS, MONTHLY_FIRST_RECHECK_MS * attempt) : VIEW_RECHECK_DELAY_MS;
-        if (baseAttempted && states.get(plans[0]!.table) === "refresh-lag") {
-          const now = performance.now();
-          const interval = now - started < FAST_RECHECK_WINDOW_MS ? REFRESH_LAG_RECHECK_MS : MONTHLY_MAX_RECHECK_MS;
+        const state = states.get(plans[0]!.table);
+        const now = performance.now();
+        const fastWindow = now - started < FAST_RECHECK_WINDOW_MS;
+        const viewCatchingUp = state === "refresh-lag" || state === "refreshing" || state === "wal-lag";
+        // An in-flight speculative base read already occupies one of this request's two slots.
+        if (waitForMonthlyView && plans.length === 1 && fastWindow && viewCatchingUp &&
+            availableSlots() >= (baseTask ? 1 : 2)) {
+          waitMs = Math.max(0, PARALLEL_VIEW_RECHECK_MS - (now - lastCheckStarted));
+        } else if (baseAttempted && state === "refresh-lag") {
+          const interval = fastWindow ? REFRESH_LAG_RECHECK_MS : MONTHLY_MAX_RECHECK_MS;
           // A slow overflow probe has already spent part (or all) of this interval.
           waitMs = Math.max(0, interval - (now - lastCheckStarted));
         }
