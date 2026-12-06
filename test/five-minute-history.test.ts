@@ -116,21 +116,37 @@ test("monthly catalog admission retries without substituting raw history", async
   assert.equal(states.get(plan.table), "ready");
 });
 
-test("bounded base read accepts the exact input limit and never exposes partial aggregates", async () => {
+test("overflow probe skips the aggregate when a matching row exists past the limit", async () => {
+  const plan = fiveMinutePlan(input)!;
+  const statements: string[] = [];
+  const result = await readBoundedBase(plan, 3, async sql => {
+    statements.push(sql);
+    return { data: [[1]], raw: { count: 1 } };
+  });
+  assert.equal(result, undefined);
+  assert.deepEqual(statements, [`select 1 as overflowRow from (${plan.baseRows}) limit 3,4`]);
+});
+
+test("bounded aggregate rechecks the input limit in its own snapshot after a clear probe", async () => {
   const plan = fiveMinutePlan(input)!;
   const raw = { columns: [{ name: "value" }, { name: "boundedInputRows" }], count: 2 };
-  const query = async (sql: string) => {
-    assert.ok(sql.includes(plan.baseRows));
-    return { data: [[8, 2], [12345, 1]], raw };
-  };
-  assert.deepEqual(await readBoundedBase(plan, 3, query), {
+  async function read(countInLastBucket: number) {
+    const statements: string[] = [];
+    const result = await readBoundedBase(plan, 3, async sql => {
+      statements.push(sql);
+      if (statements.length === 1) return { data: [], raw: { count: 0 } };
+      return { data: [[8, 2], [12345, countInLastBucket]], raw };
+    });
+    assert.equal(statements.length, 2);
+    assert.ok(statements[1]!.includes(`from (${plan.baseRows} limit 4) group by`));
+    return result;
+  }
+  assert.deepEqual(await read(1), {
     data: [[8], [12345]], raw: { columns: [{ name: "value" }], count: 2 },
   });
-  assert.equal(await readBoundedBase(plan, 2, async sql => {
-    assert.match(sql, /limit 3\) group by/i);
-    return query(sql);
-  }), undefined);
-  await assert.rejects(readBoundedBase(plan, 3, async () => ({ data: [[8, 2]], raw })));
+  assert.equal(await read(2), undefined);
+  await assert.rejects(readBoundedBase(plan, 3, async sql =>
+    sql.startsWith("select 1 ") ? { data: [], raw: { count: 0 } } : { data: [[8, 2]], raw }));
 });
 
 test("only a verified single-source refresh lag tries base once; overflow resumes view checks", async () => {
