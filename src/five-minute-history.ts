@@ -145,6 +145,7 @@ async function checkView(plan: FiveMinutePlan, query: ViewQuery, signal: AbortSi
     const state = catalogStates.find(candidate => candidate === row[1]);
     return state ?? "unavailable";
   } catch (error) {
+    if (signal.aborted) return "catalog-error";
     if (error instanceof QueryWorkloadError) {
       if (error.code === "queue-full" || error.code === "queue-timeout") return "queue-busy";
       throw error;
@@ -155,60 +156,95 @@ async function checkView(plan: FiveMinutePlan, query: ViewQuery, signal: AbortSi
 
 /** Briefly wait for a valid view to catch up, without assuming that late rows only affect the newest bucket. */
 export async function checkFiveMinuteViews(plans: FiveMinutePlan[], query: ViewQuery, requestSignal: AbortSignal, waitForMonthlyView = false, report?: (readiness: ViewReadiness) => void,
-  tryBoundedBase?: (plan: FiveMinutePlan) => Promise<boolean>) {
+  tryBoundedBase?: (plan: FiveMinutePlan, signal: AbortSignal, parallel: boolean) => Promise<boolean>,
+  availableSlots: () => number = () => 1) {
   const started = performance.now();
   const transitions: ViewProbe[] = [];
   const previous = new Map<string, FiveMinuteViewState>();
   let attempts = 0;
-  const signal = AbortSignal.any([requestSignal, AbortSignal.timeout(waitForMonthlyView ? MONTHLY_VIEW_CHECK_BUDGET_MS : VIEW_CHECK_BUDGET_MS)]);
+  const stop = new AbortController();
+  const deadline = AbortSignal.timeout(waitForMonthlyView ? MONTHLY_VIEW_CHECK_BUDGET_MS : VIEW_CHECK_BUDGET_MS);
+  const workSignal = AbortSignal.any([requestSignal, stop.signal]);
+  const signal = AbortSignal.any([workSignal, deadline]);
   const states = new Map<string, FiveMinuteViewState>(plans.map(plan => [plan.table, "catalog-error"]));
   let lastCheckStarted = started;
   let pending = plans;
   let baseAttempted = false;
   let baseComplete = false;
-  for (let attempt = 0; (waitForMonthlyView || attempt < MAX_VIEW_CHECKS) && pending.length && !signal.aborted; attempt++) {
-    if (attempt > 0) {
-      let waitMs = waitForMonthlyView ? Math.min(MONTHLY_MAX_RECHECK_MS, MONTHLY_FIRST_RECHECK_MS * attempt) : VIEW_RECHECK_DELAY_MS;
-      if (baseAttempted && states.get(plans[0]!.table) === "refresh-lag") {
-        const now = performance.now();
-        const interval = now - started < FAST_RECHECK_WINDOW_MS ? REFRESH_LAG_RECHECK_MS : MONTHLY_MAX_RECHECK_MS;
-        // A slow overflow probe has already spent part (or all) of this interval.
-        waitMs = Math.max(0, interval - (now - lastCheckStarted));
+  let baseTask: Promise<void> | undefined;
+  let baseFailure: { error: unknown } | undefined;
+
+  try {
+    for (let attempt = 0; (waitForMonthlyView || attempt < MAX_VIEW_CHECKS) && pending.length && !signal.aborted; attempt++) {
+      if (attempt > 0) {
+        let waitMs = waitForMonthlyView ? Math.min(MONTHLY_MAX_RECHECK_MS, MONTHLY_FIRST_RECHECK_MS * attempt) : VIEW_RECHECK_DELAY_MS;
+        if (baseAttempted && states.get(plans[0]!.table) === "refresh-lag") {
+          const now = performance.now();
+          const interval = now - started < FAST_RECHECK_WINDOW_MS ? REFRESH_LAG_RECHECK_MS : MONTHLY_MAX_RECHECK_MS;
+          // A slow overflow probe has already spent part (or all) of this interval.
+          waitMs = Math.max(0, interval - (now - lastCheckStarted));
+        }
+        try { await delay(waitMs, undefined, { signal }); }
+        catch (error) { if (signal.aborted) break; throw error; }
       }
-      try { await delay(waitMs, undefined, { signal }); }
-      catch (error) { if (signal.aborted) break; throw error; }
-    }
-    lastCheckStarted = performance.now();
-    // Earlier ready answers may have aged while another table caught up.
-    for (const plan of pending) {
-      if (states.get(plan.table) === "ready") states.set(plan.table, "catalog-error");
-    }
-    for (const plan of pending) {
-      if (signal.aborted) break;
-      attempts = attempt + 1;
-      const state = await checkView(plan, query, signal);
-      if (signal.aborted && transientStates.has(states.get(plan.table)!)) break;
-      states.set(plan.table, state);
-      if (report && previous.get(plan.table) !== state) {
-        transitions.push({ table: plan.table, state, attempt: attempts, elapsedMs: Math.round(performance.now() - started) });
-        previous.set(plan.table, state);
+      lastCheckStarted = performance.now();
+      if (baseTask && availableSlots() < 1) continue;
+      attempts++;
+      // Earlier ready answers may have aged while another table caught up.
+      for (const plan of pending) {
+        if (states.get(plan.table) === "ready") states.set(plan.table, "catalog-error");
       }
+      for (const plan of pending) {
+        if (signal.aborted) break;
+        const state = await checkView(plan, query, signal);
+        if (signal.aborted) break;
+        states.set(plan.table, state);
+        if (report && previous.get(plan.table) !== state) {
+          transitions.push({ table: plan.table, state, attempt: attempts, elapsedMs: Math.round(performance.now() - started) });
+          previous.set(plan.table, state);
+        }
+      }
+      if (!baseAttempted && !signal.aborted && tryBoundedBase && plans.length === 1 && states.get(plans[0]!.table) === "refresh-lag") {
+        baseAttempted = true;
+        const parallel = availableSlots() >= 2;
+        const baseSignal = waitForMonthlyView ? signal : workSignal;
+        const read = tryBoundedBase(plans[0]!, baseSignal, parallel);
+        if (parallel) {
+          baseTask = read.then(complete => {
+            if (complete && !baseSignal.aborted) {
+              baseComplete = true;
+              stop.abort(); // Wake a sleeping or in-flight catalog check.
+            }
+          }, error => {
+            if (!baseSignal.aborted) {
+              baseFailure = { error };
+              stop.abort();
+            }
+          }).finally(() => { baseTask = undefined; });
+        } else {
+          baseComplete = await read;
+          if (baseComplete) break;
+        }
+      }
+      if (![...states.values()].some(state => transientStates.has(state))) break;
+      pending = pending.filter(plan => {
+        const state = states.get(plan.table)!;
+        return state === "ready" || transientStates.has(state);
+      });
     }
-    if (!baseAttempted && !signal.aborted && tryBoundedBase && plans.length === 1 && states.get(plans[0]!.table) === "refresh-lag") {
-      baseAttempted = true;
-      baseComplete = await tryBoundedBase(plans[0]!);
-      if (baseComplete) break;
-    }
-    if (![...states.values()].some(state => transientStates.has(state))) break;
-    pending = pending.filter(plan => {
-      const state = states.get(plan.table)!;
-      return state === "ready" || transientStates.has(state);
-    });
+    // A terminal catalog state can still have a complete, bounded base answer.
+    const baseBudget = waitForMonthlyView ? signal : workSignal;
+    if (baseTask && !baseBudget.aborted && states.get(plans[0]!.table) !== "ready") await baseTask;
+  } catch (error) {
+    if (!signal.aborted || !waitForMonthlyView) throw error;
+  } finally {
+    stop.abort(); // Release speculative work as soon as the other path wins.
   }
+  if (baseFailure) throw baseFailure.error;
   report?.({ attempts, elapsedMs: Math.round(performance.now() - started), transitions });
   if (!baseComplete && (waitForMonthlyView || baseAttempted) && !requestSignal.aborted) {
     if ([...states.values()].includes("queue-busy")) throw new QueryWorkloadError("queue-timeout");
-    const lagging = [...states].filter(([, state]) => baseAttempted ? state !== "ready" : transientStates.has(state)).map(([table]) => table);
+    const lagging = [...states].filter(([, state]) => baseAttempted || deadline.aborted ? state !== "ready" : transientStates.has(state)).map(([table]) => table);
     if (lagging.length) throw new HistoryReadError(503, "Five-minute history is refreshing.", {
       code: "HISTORY_VIEW_REFRESHING", scope: "source", phase: "query", tables: lagging,
       action: "Retry when the five-minute view has caught up.",
