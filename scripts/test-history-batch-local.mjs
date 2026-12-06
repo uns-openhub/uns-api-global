@@ -86,7 +86,7 @@ try {
     finish(); send(res, 200, { columns: outputColumns, dataset, count: reportedCount });
   }));
   const controller = await listen(http.createServer(async (req, res) => {
-    if (req.url === "/api/auth/token-status") return send(res, authorization === "active" ? 200 : 403, { active: authorization === "active", protocolVersion: 1 });
+    if (req.url === "/api/auth/token-status") return send(res, authorization === "active" ? 200 : 403, { active: authorization === "active", principalType: "user", protocolVersion: 1 });
     if (req.url === "/graphql") {
       const request = await jsonBody(req);
       if (request.query?.includes("QuestDBMappings")) return send(res, 200, { data: { QuestDBMappings: ["history_retained", "history_current"].map((tableName, i) => ({ tableName, topicPrefix: "enterprise/#", processName: "local-archiver", packageName: "local-archiver", version: "1", historyId: String(i), historyRevision: "1", retiredAt: i ? null : "2026-10-01T00:00:00Z" })) } });
@@ -190,6 +190,18 @@ try {
     const aborted = assert.rejects(cancelled); await admitted; abort.abort(); await aborted;
     await waitFor(async () => active === 0, "cancelled database read"); await delay(50);
     assert.equal(dataCalls, beforeAbort + 1);
+    // A sampled GET that cannot use a materialized view must also release its SQL socket.
+    holdNext = true;
+    const sampledAbort = new AbortController();
+    const sampledParams = new URLSearchParams({ topic: topics[0], from, to, bucketMs: "1000", aggregate: "avg" });
+    const sampled = fetch(`${apiOrigin}/api/catchall?${sampledParams}`, {
+      headers: { authorization: `Bearer ${reader}` }, signal: sampledAbort.signal,
+    });
+    const interrupted = assert.rejects(sampled, { name: "AbortError" });
+    await waitFor(() => active === 1 && !holdNext, "sampled SQL admitted", 3000);
+    sampledAbort.abort();
+    await interrupted;
+    await waitFor(() => active === 0, "sampled SQL socket closed", 3000);
     const diagnostics = await call("/api/catchall/diagnostics/queries", {}, admin);
     assert.equal(diagnostics.status, 200); assert.equal(diagnostics.body.active, 0); assert.equal(diagnostics.body.queued, 0);
     const recovered = await batch({ topics: [topics[0]] }); assert.equal(recovered.body.stats.failed, 0);

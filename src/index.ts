@@ -1039,9 +1039,10 @@ async function handleApiRequest(event: UnsEvents["apiGetEvent"], requestId: stri
     );
 
     const exportRange = rawExportRange(query, range, { summary: summaryOnly, sampled: sampledRequested, transform, dedupe: dedupeRequested, maxLookbackHours: questdb.maxLookbackHours });
-    if (exportRange) {
-      Object.assign(range, exportRange);
+    if (exportRange) Object.assign(range, exportRange);
+    if (exportRange || sampledRequested) {
       historyCancellation = cancelRawExportOnDisconnect(res);
+      if (res.destroyed) return;
     }
     const parsedPath = { ...parseUnsPath(topic), captureSessionId: parseCaptureSessionId(query?.["sessionId"]) };
     await readAvailableHistory({
