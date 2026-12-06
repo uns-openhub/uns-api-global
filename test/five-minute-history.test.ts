@@ -1,5 +1,7 @@
 import { QueryWorkloadError } from "../src/query-diagnostics.js";
 import test from "node:test";
+import timers from "node:timers/promises";
+import { syncBuiltinESMExports } from "node:module";
 import assert from "node:assert/strict";
 import { setTimeout as delay } from "node:timers/promises";
 import { type FiveMinuteViewState, checkFiveMinuteViews, combinedFiveMinuteSql, fiveMinutePlan, readBoundedBase, readWithinHistorianBudget, sameFiveMinuteDefinition } from "../src/five-minute-history.js";
@@ -243,4 +245,32 @@ test("bounded base can win while a speculative catalog query is in flight", asyn
   assert.equal(pollSignal?.aborted, true);
   assert.equal(states.get(plan.table), "refresh-lag");
   assert.equal(checks, 2);
+});
+
+test("monthly catalog cadence follows capacity across refresh and WAL phases", async t => {
+  let now = 0;
+  const waits: number[] = [];
+  t.mock.method(performance, "now", () => now);
+  const sleep = t.mock.method(timers, "setTimeout", async (ms: number) => {
+    waits.push(ms);
+    now += ms;
+  });
+  syncBuiltinESMExports();
+  t.after(() => { sleep.mock.restore(); syncBuiltinESMExports(); });
+
+  const plan = fiveMinutePlan(input)!;
+  for (const slots of [2, 1]) {
+    const phases = ["refreshing", "refresh-lag", "wal-lag", "ready"];
+    waits.length = 0;
+    let baseRunning = false;
+    await checkFiveMinuteViews([plan], async () => ({ data: [[plan.definition, phases.shift()]] }),
+      new AbortController().signal, true, undefined, async (_, signal, parallel) => {
+        if (parallel) {
+          baseRunning = true;
+          await new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }));
+        }
+        return false;
+      }, () => slots - Number(baseRunning));
+    assert.deepEqual(waits, slots === 2 ? [40, 40, 40] : [75, 115, 225]);
+  }
 });
