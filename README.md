@@ -384,7 +384,8 @@ metric `numberValue`, and unit `uom`, use this definition:
 ```sql
 CREATE MATERIALIZED VIEW readings_5m AS (
   SELECT time, topic, min(numberValue) lo, max(numberValue) hi,
-         last(numberValue) v, last(uom) unit, last(time) observed
+         last(numberValue) v, last(uom) unit, last(time) observed,
+         sum(cast(numberValue as double)) value_sum, count(numberValue) value_count
   FROM readings SAMPLE BY 5m
 ) PARTITION BY DAY;
 ```
@@ -393,18 +394,20 @@ Use the base table name plus `_5m` and its designated timestamp. Include every
 present path column in this order: `topic, asset, objectType, objectId, attribute, fullTopic`.
 Use the unit column selected by the API, omitting the unit projection when there
 is none. The API checks this SELECT definition and the QuestDB catalog for each
-eligible read. For aligned ranges, Last, Min and Max can combine complete
+eligible read. Avg divides the total sum by the total non-null count, including
+raw edge measurements. For the older definition without sum and count, Avg reads
+the base table. For aligned ranges, Last, Min, Max and Avg can combine complete
 five-minute buckets with base rows at the inclusive upper edge. The API reports
 the selected view in `stats.materializedView`. Incompatible queries, a missing
 or lagging view, and tables with TTL use the existing base query. SQL deduplication,
-interval overlap, capture sessions and merged sources also use that path.
+interval overlap and capture sessions also use that path.
 
 For compatible retained sources, the GET planner makes the same choice per
 table. A single query merges interior view buckets and raw rows, retaining
 event timestamps and the source-table tie-break for Last. All sources receive
 the same measurement-time range, including late arrivals across a handover.
 `stats.historyReads` reports the table, the view actually read (or null), and
-a base-read reason. Count, Sum, Avg and requests with active row deduplication
+a base-read reason. Count, Sum and requests with active row deduplication
 keep their existing base-history semantics.
 
 ### History read replicas

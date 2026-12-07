@@ -274,3 +274,17 @@ test("monthly catalog cadence follows capacity across refresh and WAL phases", a
     assert.deepEqual(waits, slots === 2 ? [40, 40, 40] : [75, 115, 225]);
   }
 });
+
+test("Avg requires sum and non-null count, other aggregates still accept the original view", async () => {
+  for (const aggregate of ["last", "min", "max", "avg"] as const) {
+    const plan = fiveMinutePlan({ ...input, aggregate })!;
+    for (const [definition, expected] of [
+      [plan.definition, "ready"],
+      [plan.legacyDefinition, aggregate === "avg" ? "legacy-view-without-average" : "ready"],
+      [plan.definition.replace("count(numberValue)", "count()"), "definition-mismatch"],
+    ]) {
+      const states = await checkFiveMinuteViews([plan], async () => ({ data: [[definition, "ready"]] }), new AbortController().signal);
+      assert.equal(states.get(plan.table), expected);
+    }
+  }
+});
