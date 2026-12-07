@@ -6,7 +6,7 @@ import { escapeLiteral, quoteIdentifier } from "./catchall-helpers.js";
 const STEP = 300_000;
 type PlanInput = {
   table: string; columns: Set<string>; clock: string; unit: string | null;
-  from?: string; to?: string; bucketMs: number; aggregate: "last" | "min" | "max";
+  from?: string; to?: string; bucketMs: number; aggregate: "last" | "min" | "max" | "avg";
   pathPredicates: string[]; envelope: boolean; outputColumn: string | null;
 };
 
@@ -24,7 +24,10 @@ export function fiveMinutePlan(input: PlanInput) {
   const dimensions = ["topic","asset","objectType","objectId","attribute","fullTopic"].filter(c => columns.has(c));
   const fields = [clock, ...dimensions, "min(numberValue) lo", "max(numberValue) hi", "last(numberValue) v",
     ...(unit ? [`last(${unit}) unit`] : []), `last(${clock}) observed`];
-  const definition = `select ${fields.join(",")} from ${table} sample by 5m`;
+  const select = (projection: string[]) => `select ${projection.join(",")} from ${table} sample by 5m`;
+  const legacyDefinition = select(fields);
+  const definition = select([...fields, "sum(cast(numberValue as double)) value_sum", "count(numberValue) value_count"]);
+  const weighted = aggregate === "avg";
   const literal = escapeLiteral(name);
   const catalog = `select m.view_sql, case
     when w.suspended or bw.suspended then 'wal-suspended'
@@ -46,13 +49,15 @@ export function fiveMinutePlan(input: PlanInput) {
   const where = input.pathPredicates.join(" AND ");
   const boundary = escapeLiteral(new Date(edge).toISOString());
   const ts = quoteIdentifier(clock);
-  const interior = `select ${ts} as t,lo,hi,v,observed${unit ? ",unit" : ""} from ${quoteIdentifier(name)}
+  const interior = `select ${ts} as t,lo,hi,v,observed${weighted ? ",value_sum,value_count" : ""}${unit ? ",unit" : ""} from ${quoteIdentifier(name)}
     where ${where} and ${ts} >= ${escapeLiteral(from)} and ${ts} < ${boundary}`;
-  const rawRows = `select ${ts} as t,numberValue as lo,numberValue as hi,numberValue as v,${ts} as observed${unit ? ", " + quoteIdentifier(unit) + " as unit" : ""}
+  // Each non-null base measurement contributes once, including rows at the upper edge.
+  const weights = weighted ? ",cast(numberValue as double) as value_sum,case when numberValue is null then 0L else 1L end as value_count" : "";
+  const rawRows = `select ${ts} as t,numberValue as lo,numberValue as hi,numberValue as v,${ts} as observed${weights}${unit ? ", " + quoteIdentifier(unit) + " as unit" : ""}
     from ${quoteIdentifier(table)} where ${where}`;
   const tail = `${rawRows} and ${ts} >= ${boundary} and ${ts} <= ${escapeLiteral(to)}`;
   const baseRows = `${rawRows} and ${ts} >= ${escapeLiteral(from)} and ${ts} <= ${escapeLiteral(to)}`;
-  const value = {last:"last(v)", min:"min(lo)", max:"max(hi)"}[aggregate];
+  const value = {last:"last(v)", min:"min(lo)", max:"max(hi)", avg:"sum(value_sum)/nullif(sum(value_count),0)"}[aggregate];
   const projections = [`${value} as value`];
   if (input.outputColumn) projections.push(`${value} as ${quoteIdentifier(input.outputColumn)}`);
   if (unit) {
@@ -61,7 +66,7 @@ export function fiveMinutePlan(input: PlanInput) {
   }
   if (input.envelope) projections.push("min(lo) as bucketMin","max(hi) as bucketMax");
   const bucket = `timestamp_floor('${bucketMs}T',t)`;
-  return { name, table, catalog, definition, baseRows, viewRows: `${interior} union all ${tail}`,
+  return { name, table, catalog, definition, legacyDefinition, weighted, baseRows, viewRows: `${interior} union all ${tail}`,
     projection: `${bucket} as timestamp,${projections.join(",")}`, bucket };
 }
 
@@ -111,7 +116,7 @@ export function sameFiveMinuteDefinition(actual: unknown, expected: string): boo
 
 const catalogStates = ["ready", "wal-suspended", "incompatible", "refreshing", "refresh-lag", "wal-lag", "unavailable"] as const;
 type CatalogState = typeof catalogStates[number];
-export type FiveMinuteViewState = CatalogState | "missing-metadata" | "definition-mismatch" | "queue-busy" | "catalog-error" | "view-read-failed";
+export type FiveMinuteViewState = CatalogState | "missing-metadata" | "definition-mismatch" | "legacy-view-without-average" | "queue-busy" | "catalog-error" | "view-read-failed";
 const transientStates: ReadonlySet<FiveMinuteViewState> = new Set(["refreshing", "refresh-lag", "wal-lag", "queue-busy"]);
 const VIEW_CHECK_BUDGET_MS = 1_000;
 const VIEW_RECHECK_DELAY_MS = 200;
@@ -145,7 +150,10 @@ async function checkView(plan: FiveMinutePlan, query: ViewQuery, signal: AbortSi
     const { data } = await query(plan.catalog, signal);
     const row = data[0];
     if (!Array.isArray(row)) return "missing-metadata";
-    if (!sameFiveMinuteDefinition(row[0], plan.definition)) return "definition-mismatch";
+    if (!sameFiveMinuteDefinition(row[0], plan.definition)) {
+      if (!sameFiveMinuteDefinition(row[0], plan.legacyDefinition)) return "definition-mismatch";
+      if (plan.weighted) return "legacy-view-without-average";
+    }
     const state = catalogStates.find(candidate => candidate === row[1]);
     const [, , baseId, viewId, committed, applied, refreshed] = row;
     if ([baseId, viewId, committed, applied].every(value => Number.isSafeInteger(value) && value >= 0)) {

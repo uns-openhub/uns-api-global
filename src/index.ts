@@ -1128,7 +1128,7 @@ async function handleApiRequest(event: UnsEvents["apiGetEvent"], requestId: stri
           sql = buildBucketSql(sourceSql, temporal, metricColumn, unitColumn, aggregate, bucketMs, requestedMetricColumn, envelope);
           if (!dedupeApplied && !parsedPath.captureSessionId &&
               metricColumn === "numberValue" && temporal.fromColumn === temporal.toColumn &&
-              (aggregate === "min" || aggregate === "max" || aggregate === "last")) {
+              (aggregate === "min" || aggregate === "max" || aggregate === "last" || aggregate === "avg")) {
             const candidates = tables.map(table => fiveMinutePlan({ table, columns: tableColumns, clock: temporal.fromColumn, unit: unitColumn,
               ...range, bucketMs, aggregate, pathPredicates: buildPathPredicates(parsedPath, tableColumns),
               envelope, outputColumn: requestedMetricColumn }));
