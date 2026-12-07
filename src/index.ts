@@ -396,6 +396,11 @@ const swaggerDoc = {
             description: "Full attribute topic path",
           },
           {
+            name: "x-uns-history-timeout-ms", in: "header", required: false,
+            schema: { type: "integer", minimum: 1, maximum: 9999 },
+            description: "Administrator only. Limits this sampled request from the first data SQL dispatch. Expiry returns 503. Omit on the next request to use the normal deadline.",
+          },
+          {
             name: "sessionId", in: "query", required: false,
             schema: {type: "string", maxLength: 128},
             description: "Exact Capture session restriction, applied with topic and time before limits or sampling. Requires sessionId in the history schema.",
@@ -943,6 +948,16 @@ async function handleApiRequest(event: UnsEvents["apiGetEvent"], requestId: stri
   const historyStartedAt = performance.now();
   let historyCancellation: ReturnType<typeof cancelRawExportOnDisconnect> | undefined;
   let historianBudget: AbortSignal | undefined;
+  let timeoutMs: number | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const adminDeadline = new AbortController();
+  const dataQuery = (sql: string, signal?: AbortSignal) =>
+    queryQuestDbHttp(queryDiagnostics, questdb, sql, "history", signal, () => {
+      res.setHeader("x-uns-history-execution", "started");
+      if (timeoutMs !== undefined && timer === undefined) {
+        timer = setTimeout(() => adminDeadline.abort(), timeoutMs);
+      }
+    });
   try {
     if (historyReader && (req.method !== "GET" || isBatchRequest(req) ||
         runtimeInspectionKind(normalizeRequestPath(req.path ?? ""), apiBasePath))) {
@@ -961,6 +976,7 @@ async function handleApiRequest(event: UnsEvents["apiGetEvent"], requestId: stri
       return;
     }
 
+    res.setHeader("x-uns-history-execution", "not-started");
     const bearer = extractBearerToken(req?.headers?.["authorization"]);
     if (!bearer) throw new HttpError(401, "Missing Authorization header");
     const authenticatedClaims = await queryDiagnostics.measureHistoryStage("authentication", () =>
@@ -1023,6 +1039,15 @@ async function handleApiRequest(event: UnsEvents["apiGetEvent"], requestId: stri
     const aggregate = parseAggregateMode(query?.["aggregate"]) ?? DEFAULT_BUCKET_AGGREGATE;
     const requestedMetricColumn = parseOptionalColumnParam(query?.["column"] ?? query?.["metricColumn"], "column");
     const sampledRequested = !summaryOnly && (requestedMaxPoints !== null || requestedBucketMs !== null);
+    const requestedTimeout = req.headers["x-uns-history-timeout-ms"];
+    if (requestedTimeout !== undefined) {
+      if (!canInspectRuntime(authenticatedClaims)) throw new HttpError(403, "Administrator role required");
+      if (req.method !== "GET" || !sampledRequested || !query?.["from"] || !query?.["to"] ||
+          typeof requestedTimeout !== "string" || !/^[1-9][0-9]{0,3}$/.test(requestedTimeout)) {
+        throw new HttpError(400, "The history timeout requires a sampled range and an integer from 1 to 9999 ms.");
+      }
+      timeoutMs = Number(requestedTimeout);
+    }
     if (
       sampledRequested &&
       requestedMaxPoints !== null &&
@@ -1044,6 +1069,8 @@ async function handleApiRequest(event: UnsEvents["apiGetEvent"], requestId: stri
       historyCancellation = cancelRawExportOnDisconnect(res);
       if (res.destroyed) return;
     }
+    const dataSignal = timeoutMs === undefined ? historyCancellation?.signal :
+      AbortSignal.any([historyCancellation!.signal, adminDeadline.signal]);
     const parsedPath = { ...parseUnsPath(topic), captureSessionId: parseCaptureSessionId(query?.["sessionId"]) };
     await readAvailableHistory({
       tables: candidateTables, mappings,
@@ -1147,7 +1174,7 @@ async function handleApiRequest(event: UnsEvents["apiGetEvent"], requestId: stri
           historyCancellation ??= cancelRawExportOnDisconnect(res);
           const remaining = HISTORIAN_RESPONSE_BUDGET_MS - Math.ceil(performance.now() - historyStartedAt);
           const deadline = remaining > 0 ? AbortSignal.timeout(remaining) : AbortSignal.abort();
-          historianBudget = AbortSignal.any([historyCancellation.signal, deadline]);
+          historianBudget = AbortSignal.any([dataSignal ?? historyCancellation.signal, deadline]);
         }
         const budget = historianBudget;
         const monthly = range.from && range.to && Date.parse(range.to) - Date.parse(range.from) >= 28 * 86_400_000 - 1;
@@ -1160,7 +1187,7 @@ async function handleApiRequest(event: UnsEvents["apiGetEvent"], requestId: stri
             let outcome = "failed";
             try {
               const result = await readHistory([plan.table], "query", () => readWithinHistorianBudget(signal,
-                () => readBoundedBase(plan, rowLimit, statement => queryQuestDb(questdb, statement, signal))));
+                () => readBoundedBase(plan, rowLimit, statement => dataQuery(statement, signal))));
               signal.throwIfAborted();
               boundedBaseResult = result;
               outcome = result ? "complete" : "wait-for-view";
@@ -1174,9 +1201,9 @@ async function handleApiRequest(event: UnsEvents["apiGetEvent"], requestId: stri
         for (const [table, state] of viewStates) if (state === "ready") readyViews.add(table);
         if (!boundedBaseResult && readyViews.size && !budget.aborted) {
           try {
-            rolledResult = await readHistory(tables, "query", () => queryQuestDb(questdb, combinedFiveMinuteSql(plans, readyViews), budget));
+            rolledResult = await readHistory(tables, "query", () => dataQuery(combinedFiveMinuteSql(plans, readyViews), budget));
           } catch (error) {
-            if (boundedBaseAttempted || error instanceof QueryWorkloadError) throw error;
+            if (budget.aborted || boundedBaseAttempted || error instanceof QueryWorkloadError) throw error;
             for (const table of readyViews) viewStates.set(table, "view-read-failed");
           }
         }
@@ -1188,8 +1215,8 @@ async function handleApiRequest(event: UnsEvents["apiGetEvent"], requestId: stri
       const rawResult = boundedBaseResult ?? rolledResult ?? await readHistory(tables, "query", () => {
         const budget = historianBudget;
         return budget
-          ? readWithinHistorianBudget(budget, () => queryQuestDb(questdb, sql, budget))
-          : queryQuestDb(questdb, sql, historyCancellation?.signal);
+          ? readWithinHistorianBudget(budget, () => dataQuery(sql, budget))
+          : dataQuery(sql, dataSignal);
       });
       await queryDiagnostics.measureHistoryStage("responsePreparation", () => {
         const result = sampling.mode === "bucketed" && sampling.transform === "delta"
@@ -1266,6 +1293,11 @@ async function handleApiRequest(event: UnsEvents["apiGetEvent"], requestId: stri
     });
   } catch (error) {
     if (historyCancellation?.signal.aborted || res.destroyed) return;
+    if (queryDiagnostics.requestHasSqlWork) res.setHeader("x-uns-history-execution", "started");
+    if (adminDeadline.signal.aborted) {
+      res.status(503).json({ error: "History request deadline exceeded", requestId });
+      return;
+    }
     if (error instanceof AuthorizationStatusError || error instanceof HttpError || error instanceof CatchallParameterError || error instanceof HistorySourceError || error instanceof HistoryReadError || error instanceof QueryWorkloadError || error instanceof QuestDbQueryError) {
       res.status(error.status).json({ error: error.message, requestId, ...((error instanceof HistoryReadError || error instanceof HistorySourceError) && error.diagnostic ? { diagnostic: error.diagnostic } : {}) });
       return;
@@ -1274,6 +1306,7 @@ async function handleApiRequest(event: UnsEvents["apiGetEvent"], requestId: stri
     logger.error({ component: "questdb-query-diagnostics", event: "http.failed", requestId, message: "Catch-all request failed; inspect correlated query diagnostics." });
     res.status(500).json({ error: "Internal server error", requestId });
   } finally {
+    clearTimeout(timer);
     historyCancellation?.dispose();
     queryDiagnostics.finishRequest(res.statusCode);
   }

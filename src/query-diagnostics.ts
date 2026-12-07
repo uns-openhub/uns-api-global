@@ -323,6 +323,12 @@ export class QueryDiagnostics {
       recent: this.recent.map((record) => ({ ...record })),
     };
   }
+  /** A shared query may already be running when this request attaches to it. */
+  get requestHasSqlWork(): boolean {
+    const request = this.storage.getStore();
+    return !!request && (request.queries > 0 || request.coalesced > 0);
+  }
+
   get availableSlots(): number {
     return this.options.maxConcurrent - this.active;
   }
