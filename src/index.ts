@@ -1,3 +1,4 @@
+import { VirtualReader } from "./virtual-reader.js";
 import { readBoundedBase, checkFiveMinuteViews, combinedFiveMinuteSql, type FiveMinutePlan, type FiveMinuteViewState, fiveMinutePlan,
   HISTORIAN_RESPONSE_BUDGET_MS, readWithinHistorianBudget } from "./five-minute-history.js";
 import { mapHistoryRequests } from "./history-request-work.js";
@@ -888,6 +889,13 @@ const registrationFilters = historyReader
   : (catchAllTopicFilters.length ? catchAllTopicFilters : ["#"]);
 
 const routeEnvironment = routeRegistrationEnvironment(process.env);
+// Legacy launchers never opt into source resolution. Once enabled, a failed
+// resolution must not be interpreted as a cache miss or a QuestDB lookup.
+const virtualReader = VirtualReader.forLaunch(
+  process.env["UNS_VIRTUAL_READ_PROTOCOL"], routeEnvironment,
+  () => controllerTokenProvider.getAccessToken(), questdb.maxResponseBytes,
+);
+type VirtualSources = Awaited<ReturnType<VirtualReader["resolve"]>>;
 const routeOwnerRegistration = routeEnvironment ? new RouteOwnerRegistration({ ...routeEnvironment,
   active: () => !statefulMigration || ownershipPrepared,
   processName: config.uns.processName,
@@ -1011,19 +1019,7 @@ async function handleApiRequest(event: UnsEvents["apiGetEvent"], requestId: stri
       await validateCatchAllAccess(req, topic, catchAllAuth);
     });
 
-    const tableFromQuery = sanitizeTable(String(query?.["table"] ?? ""));
-    const tableFromDataSource = resolveTablePrefix(dataSources, topic);
-    const { mappings, candidateTables } = await queryDiagnostics.measureHistoryStage("tableMapping", async () => {
-      const mappings = await resolveHistoryFromController(topic, { controllerGraphqlUrl, tokenProvider: controllerTokenProvider });
-      const candidateTables = tableFromQuery || tableFromDataSource ? [tableFromQuery || tableFromDataSource!] : validateHistoryMappings(mappings);
-      return { mappings, candidateTables };
-    });
-    if (!candidateTables.length) {
-      throw new HttpError(
-        400,
-        "Missing or invalid query param: table (and no matching QuestDB mapping found). Provide ?table= or configure mappings in controller.",
-      );
-    }
+
 
     const summaryOnly = toBoolean(query?.["summaryOnly"] ?? query?.["summary"]);
     const limit = clampLimit(query?.["limit"], questdb.defaultLimit, questdb.maxLimit);
@@ -1065,12 +1061,45 @@ async function handleApiRequest(event: UnsEvents["apiGetEvent"], requestId: stri
 
     const exportRange = rawExportRange(query, range, { summary: summaryOnly, sampled: sampledRequested, transform, dedupe: dedupeRequested, maxLookbackHours: questdb.maxLookbackHours });
     if (exportRange) Object.assign(range, exportRange);
-    if (exportRange || sampledRequested) {
+    if (exportRange || sampledRequested || virtualReader) {
       historyCancellation = cancelRawExportOnDisconnect(res);
       if (res.destroyed) return;
     }
     const dataSignal = timeoutMs === undefined ? historyCancellation?.signal :
       AbortSignal.any([historyCancellation!.signal, adminDeadline.signal]);
+    if (virtualReader && dataSignal) {
+      const sources = await virtualReader.resolve([topic], bearer, dataSignal, () => {
+        res.setHeader("x-uns-history-execution", "started");
+        if (timeoutMs !== undefined) timer = setTimeout(() => adminDeadline.abort(), timeoutMs);
+      });
+      if (sources.has(topic)) {
+        const {data, stats} = await sources.range(topic, {
+          range, limit, aggregate, column: requestedMetricColumn, maxPoints: requestedMaxPoints,
+          bucketMs: requestedBucketMs, envelope: toBoolean(query?.["envelope"]),
+          incompatible: !!(summaryOnly || transform !== "raw" || timeField === "interval"
+            || query?.["table"] || query?.["sessionId"]),
+        });
+        if (Buffer.byteLength(JSON.stringify({data, stats})) > questdb.maxResponseBytes)
+          throw new HttpError(413, "Virtual response exceeds maxResponseBytes.");
+        res.setHeader("Cache-Control", "no-store");
+        res.status(200).json({data, stats});
+        return;
+      }
+    }
+
+    const tableFromQuery = sanitizeTable(String(query?.["table"] ?? ""));
+    const tableFromDataSource = resolveTablePrefix(dataSources, topic);
+    const { mappings, candidateTables } = await queryDiagnostics.measureHistoryStage("tableMapping", async () => {
+      const mappings = await resolveHistoryFromController(topic, { controllerGraphqlUrl, tokenProvider: controllerTokenProvider });
+      const candidateTables = tableFromQuery || tableFromDataSource ? [tableFromQuery || tableFromDataSource!] : validateHistoryMappings(mappings);
+      return { mappings, candidateTables };
+    });
+    if (!candidateTables.length) {
+      throw new HttpError(
+        400,
+        "Missing or invalid query param: table (and no matching QuestDB mapping found). Provide ?table= or configure mappings in controller.",
+      );
+    }
     const parsedPath = { ...parseUnsPath(topic), captureSessionId: parseCaptureSessionId(query?.["sessionId"]) };
     await readAvailableHistory({
       tables: candidateTables, mappings,
@@ -1611,6 +1640,7 @@ async function handleBatchRequest(req: any, res: any, requestId: string): Promis
   }
 
   const cancellation = cancelRawExportOnDisconnect(res);
+  const bearer = extractBearerToken(req.headers["authorization"]) ?? "";
   try {
     if (mode === "last") {
       if (body?.sessionId !== undefined) throw new HttpError(400, "sessionId requires range history; latest-value cache is not session filtered.");
@@ -1618,9 +1648,9 @@ async function handleBatchRequest(req: any, res: any, requestId: string): Promis
       const counterResetPolicy = parseCounterResetPolicy(body?.counterResetPolicy ?? body?.resetPolicy);
       const bindingConsistency=parseBindingConsistency(body?.bindingConsistency);
       if(bindingConsistency==='current'&&!entitySelectors.length) throw new HttpError(400,'Current binding consistency requires entitySelectors.');
-      await handleBatchLast(topics, entitySelectors, res, { transform, counterResetPolicy, bindingConsistency }, accessRules, cancellation.signal);
+      await handleBatchLast(topics, entitySelectors, res, { transform, counterResetPolicy, bindingConsistency }, accessRules, cancellation.signal, bearer);
     } else {
-      await handleBatchRange(topics, entitySelectors, body, res, accessRules, cancellation.signal);
+      await handleBatchRange(topics, entitySelectors, body, res, accessRules, cancellation.signal, bearer);
     }
   } finally {
     cancellation.dispose();
@@ -1663,7 +1693,7 @@ type BatchLastResult = {
   timestamp: string | null;
   dataGroup: string | null;
   ageMs: number | null;
-  source: "cache" | "questdb" | "miss";
+  source: "cache" | "questdb" | "miss" | "virtual";
   sql: string | null;
   counter: BatchLastCounterResult | null;
   history?: LastValueEntry["history"];
@@ -1766,7 +1796,7 @@ async function tryQuestDbLastRowFallback(topic: string): Promise<{ entry: LastVa
   });
 }
 
-async function resolveBatchLastResults(topics: string[], options: BatchLastOptions, signal?: AbortSignal): Promise<BatchLastResult[]> {
+async function resolveBatchLastResults(topics: string[], options: BatchLastOptions, signal: AbortSignal, sources?: VirtualSources): Promise<BatchLastResult[]> {
   const now = Date.now();
 
   // First pass: serve everything from the in-memory cache and collect misses.
@@ -1776,9 +1806,15 @@ async function resolveBatchLastResults(topics: string[], options: BatchLastOptio
   type MissIndex = { topic: string; idx: number };
   const results: BatchLastResult[] = new Array(topics.length);
   const misses: MissIndex[] = [];
+  const virtual = new Map<string, number[]>();
 
   for (let i = 0; i < topics.length; i++) {
     const topic = topics[i]!;
+    if (sources?.has(topic)) {
+      const key = sanitizeTopic(topic);
+      virtual.set(key, [...(virtual.get(key) ?? []), i]);
+      continue;
+    }
     const entry = lastValueMap.get(topic);
     if (entry) {
       queryDiagnostics.cache("cacheHits");
@@ -1806,6 +1842,19 @@ async function resolveBatchLastResults(topics: string[], options: BatchLastOptio
   // we don't hammer the database on repeat requests for permanently-empty
   // topics. Successful lookups are inserted into lastValueMap so the next
   // batch call hits the fast path.
+  if (sources && virtual.size) {
+    await mapHistoryRequests([...virtual], historyRequestConcurrency, async ([key, indices]) => {
+      let result: BatchLastResult;
+      try {
+        if (options.transform !== "raw") throw new CatchallParameterError(400, "Virtual counters do not support delta.");
+        result = await sources.latest(key, now);
+      } catch (error) {
+        result = failedBatchLastResult(key, error);
+        if (error instanceof CatchallParameterError) Object.assign(result, {status: error.status, error: error.message});
+      }
+      for (const index of indices) results[index] = {...result, topic: topics[index]!};
+    }, signal);
+  }
   const eligible = batchLastFallbackRotation.select(misses, topics);
 
   if (eligible.length > 0) {
@@ -1839,7 +1888,8 @@ async function handleBatchLast(
   res: any,
   options: BatchLastOptions,
   accessRules: string[],
-  signal?: AbortSignal,
+  signal: AbortSignal,
+  bearer: string,
 ): Promise<void> {
   if (entitySelectors.length && options.transform === "delta") {
     throw new HttpError(400, "entitySelectors do not support transform=delta until cross-binding boundary calculation is enabled.");
@@ -1880,7 +1930,11 @@ async function handleBatchLast(
   const entityTopics = Array.from(new Set(
     entityPlan?.selectors.flatMap((selector) => selector.intervals.map((interval) => interval.topic)) ?? [],
   ));
-  const allResults = await resolveBatchLastResults([...topics, ...entityTopics], options, signal);
+  const paths = [...topics, ...entityTopics];
+  const sources = await virtualReader?.resolve(paths, bearer, signal);
+  if (sources && entityTopics.some(t => sources.has(t)))
+    throw new HttpError(400, "Virtual attributes require explicit topic selection.");
+  const allResults = await resolveBatchLastResults(paths, options, signal, sources);
   const topicResults = allResults.slice(0, topics.length);
   const entityTopicResults = new Map(
     allResults.slice(topics.length).map((result) => [result.topic, result]),
@@ -1940,6 +1994,7 @@ async function handleBatchLast(
       requested: topics.length,
       requestedEntities: entitySelectors.length,
       hits: topicResults.filter(r => r.source === "cache").length,
+      virtualHits: topicResults.filter(r => r.source === "virtual" && r.timestamp !== null).length,
       questdbHits: topicResults.filter(r => r.source === "questdb").length,
       misses: topicResults.filter(r => r.source === "miss" && !r.error).length,
       failed: topicResults.filter(r => r.error).length,
@@ -1963,6 +2018,7 @@ async function handleBatchRange(
   res: any,
   accessRules: string[],
   signal: AbortSignal,
+  bearer: string,
 ): Promise<void> {
   const captureSessionId = parseCaptureSessionId(body?.sessionId);
   if (captureSessionId && entitySelectors.length) throw new HttpError(400, "sessionId requires explicit topic history, not entity selectors.");
@@ -2057,6 +2113,7 @@ async function handleBatchRange(
       }))) ?? []),
   ];
 
+  const sources = await virtualReader?.resolve(queryRequests.map(r => r.topic), bearer, signal);
   // Resolve paths in bounded parallel work using the effective deployment
   // allocation. Each path reads schemas serially to avoid nested fan-out.
   // A batch must not exhaust its own shared query waiting budget.
@@ -2071,6 +2128,15 @@ async function handleBatchRange(
     queryRequests, historyRequestConcurrency, async (queryRequest) => {
       const { topic, range } = queryRequest;
       try {
+        if (sources?.has(topic)) {
+          const result = await sources.range(topic, {
+            range, limit, aggregate, column: requestedMetricColumn, maxPoints: requestedMaxPoints,
+            bucketMs: requestedBucketMs, envelope: toBoolean(body?.envelope),
+            incompatible: !!(summaryOnly || transform !== "raw" || timeField === "interval" ||
+              body?.table || captureSessionId || queryRequest.entitySelectorIndex !== null),
+          });
+          return {...queryRequest, ...result};
+        }
         const tableFromDataSource = resolveTablePrefix(dataSources, topic);
         const mappings = await resolveHistoryFromController(topic, { controllerGraphqlUrl, tokenProvider: controllerTokenProvider });
         const candidateTables = tableFromDataSource ? [tableFromDataSource] : validateHistoryMappings(mappings);
@@ -2323,7 +2389,7 @@ async function handleBatchRange(
         toExclusive: segment.range.toExclusive === true,
         error: segment.error,
         sql: segment.sql,
-        ...(segment.stats?.history.missingTables ? { history: segment.stats.history } : {}),
+        ...(segment.stats && "history" in segment.stats && segment.stats.history.missingTables ? { history: segment.stats.history } : {}),
         rowCount: Array.isArray(segment.data) ? segment.data.length : 0,
       })),
     };
