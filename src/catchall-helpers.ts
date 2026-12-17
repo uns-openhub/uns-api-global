@@ -49,7 +49,34 @@ export type CounterDeltaValue = {
   reset: boolean;
 };
 
+type CounterLimits = { maxGapMs: number; rollover?: number };
+
+// Opt in explicitly. Existing raw and sampled reset policies retain their semantics.
+export function parseCounterLimits(input: Record<string, unknown>, topics: string[], sampledDelta: boolean) {
+  const limits = new Map<string, CounterLimits>();
+  const gap = input["counterMaxGapMs"];
+  const rollover = input["counterRollover"];
+  if (gap === undefined && rollover === undefined) return limits;
+  const maxGapMs = toNumber(gap);
+  if (!sampledDelta || !topics.length || maxGapMs === null || !Number.isSafeInteger(maxGapMs) || maxGapMs <= 0 ||
+      input["counterResetPolicy"] !== undefined || input["resetPolicy"] !== undefined) {
+    throw new HttpError(400, "Strict counter reads require sampled delta, positive integer counterMaxGapMs and no reset policy.");
+  }
+  for (const topic of topics) limits.set(topic, { maxGapMs });
+  if (rollover !== undefined) {
+    const entries = typeof rollover === "object" && rollover !== null && !Array.isArray(rollover)
+      ? Object.entries(rollover) : topics.map(topic => [topic, rollover] as const);
+    for (const [topic, value] of entries) {
+      const modulus = toNumber(value);
+      if (!limits.has(topic) || modulus === null || modulus <= 0) throw new HttpError(400, "Expected positive counterRollover for requested topics only.");
+      limits.set(topic, { maxGapMs, rollover: modulus });
+    }
+  }
+  return limits;
+}
+
 type CounterBoundarySample = {
+  segment: number;
   timestampMs: number;
   rawValue: number;
   unwrappedValue: number;
@@ -275,7 +302,7 @@ export function parseCounterResetPolicy(value: unknown): CounterResetPolicy {
   if (!normalized || normalized === "new-value") return "new-value";
   if (normalized === "null") return "null";
   if (normalized === "rollover") {
-    throw new HttpError(400, "counterResetPolicy=rollover is not supported yet; use new-value or null.");
+    throw new HttpError(400, "For bucket rollover use counterRollover and counterMaxGapMs instead of counterResetPolicy.");
   }
   throw new HttpError(400, "Invalid query param: counterResetPolicy (allowed: new-value|null)");
 }
@@ -985,11 +1012,14 @@ function buildCounterBoundarySamples(
   metricColumn: string,
   unitColumn: string | null,
   resetPolicy: CounterResetPolicy,
+  limits?: CounterLimits,
 ): CounterBoundarySample[] {
   const baseSamples = rows
     .map(row => {
       const timestampMs = toTimestampMs(row[timestampColumn]);
       const rawValue = toNumber(row[metricColumn]);
+      if (limits && (timestampMs === null || rawValue === null || rawValue < 0 ||
+          (limits.rollover !== undefined && rawValue >= limits.rollover))) throw new HttpError(422, "Invalid counter sample.");
       if (timestampMs === null || rawValue === null) return null;
       const unit = unitColumn ? row[unitColumn] : null;
       return {
@@ -1006,14 +1036,28 @@ function buildCounterBoundarySamples(
   let previousUnwrapped: number | null = null;
   let offset = 0;
 
+  let segment = 0;
   for (const sample of baseSamples) {
-    if (previousRaw !== null && previousUnwrapped !== null && sample.rawValue < previousRaw) {
+    const prior = samples.at(-1);
+    if (limits && prior) {
+      const elapsed = sample.timestampMs - prior.timestampMs;
+      const step = sample.rawValue - prior.rawValue;
+      if (prior.uom !== sample.uom || (!elapsed && step !== 0)) throw new HttpError(422, "Inconsistent counter samples.");
+      const modulus = limits.rollover;
+      if (elapsed > limits.maxGapMs || (step < 0 && (!modulus || modulus + step > modulus / 10000))) {
+        // Never bridge a missing span or an unexplained reset, even inside a bucket.
+        segment++;
+        offset = 0;
+      } else if (step < 0 && modulus) {
+        offset += modulus;
+      }
+    } else if (previousRaw !== null && previousUnwrapped !== null && sample.rawValue < previousRaw) {
       offset = resetPolicy === "new-value"
         ? previousUnwrapped
         : previousUnwrapped - sample.rawValue;
     }
     const unwrappedValue = sample.rawValue + offset;
-    const mapped = { ...sample, unwrappedValue };
+    const mapped = { ...sample, unwrappedValue, segment };
     const last = samples[samples.length - 1];
     if (last && last.timestampMs === sample.timestampMs) {
       samples[samples.length - 1] = mapped;
@@ -1027,7 +1071,7 @@ function buildCounterBoundarySamples(
   return samples;
 }
 
-function interpolateCounterValue(samples: CounterBoundarySample[], timestampMs: number): number | null {
+function interpolateCounterValue(samples: CounterBoundarySample[], timestampMs: number) {
   if (!samples.length) return null;
   if (timestampMs < samples[0]!.timestampMs || timestampMs > samples[samples.length - 1]!.timestampMs) return null;
 
@@ -1040,13 +1084,14 @@ function interpolateCounterValue(samples: CounterBoundarySample[], timestampMs: 
   }
 
   const before = samples[lo]!;
-  if (before.timestampMs === timestampMs) return before.unwrappedValue;
+  if (before.timestampMs === timestampMs) return before;
   const after = samples[hi]!;
-  if (after.timestampMs === timestampMs) return after.unwrappedValue;
-  if (after.timestampMs <= before.timestampMs) return before.unwrappedValue;
+  if (after.timestampMs === timestampMs) return after;
+  if (after.timestampMs <= before.timestampMs) return before;
 
   const ratio = (timestampMs - before.timestampMs) / (after.timestampMs - before.timestampMs);
-  return before.unwrappedValue + (after.unwrappedValue - before.unwrappedValue) * ratio;
+  if (before.segment !== after.segment) return null;
+  return { segment: before.segment, unwrappedValue: before.unwrappedValue + (after.unwrappedValue - before.unwrappedValue) * ratio };
 }
 
 function unitAtOrBefore(samples: CounterBoundarySample[], timestampMs: number): string | null {
@@ -1068,6 +1113,7 @@ export function buildBoundaryCounterDeltaResponse(
   bucketMs: number,
   resetPolicy: CounterResetPolicy,
   outputMetricColumn: string | null = null,
+  limits?: CounterLimits,
 ): QuestDbHistoryResponse {
   const fromMs = toTimestampMs(requestedRange.from);
   const toMs = toTimestampMs(requestedRange.to);
@@ -1090,7 +1136,7 @@ export function buildBoundaryCounterDeltaResponse(
   if (fromMs === null || toMs === null || toMs <= fromMs) return { data: [], raw };
 
   const sourceRows = mapQuestDbRowsToObjects(sourceResult.data, sourceResult.raw);
-  const samples = buildCounterBoundarySamples(sourceRows, temporal.fromColumn, metricColumn, unitColumn, resetPolicy);
+  const samples = buildCounterBoundarySamples(sourceRows, temporal.fromColumn, metricColumn, unitColumn, resetPolicy, limits);
   const data: unknown[][] = [];
   const firstBucketStartMs = Math.ceil(fromMs / bucketMs) * bucketMs;
 
@@ -1099,7 +1145,8 @@ export function buildBoundaryCounterDeltaResponse(
     const startValue = interpolateCounterValue(samples, bucketStartMs);
     const endValue = interpolateCounterValue(samples, bucketEndMs);
     if (startValue === null || endValue === null) continue;
-    const delta = Math.max(0, endValue - startValue);
+    if (startValue.segment !== endValue.segment) continue;
+    const delta = Math.max(0, endValue.unwrappedValue - startValue.unwrappedValue);
     if (!Number.isFinite(delta)) continue;
 
     const row: unknown[] = [new Date(bucketStartMs).toISOString(), delta];

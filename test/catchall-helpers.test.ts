@@ -51,6 +51,7 @@ import {
   normalizeTopicPath,
   parseAggregateMode,
   parseCounterResetPolicy,
+  parseCounterLimits,
   parseHistoryTransformMode,
   parsePositiveIntegerParam,
   parseTimeFieldPreference,
@@ -953,4 +954,35 @@ test("nested Asset legacy observations prefer exact fullTopic when tuple parsing
   assert.equal(sql.split(`"fullTopic" = '${path}'`).length-1,2,"Both resolved and legacy rows must use the exact source path");
   assert(sql.includes(`"stableEntityId" = '11111111-1111-4111-8111-111111111111'`));
   assert(!sql.includes("lower-roll"));
+});
+
+test("strict delta validates each requested modulus and requires sampled reads", () => {
+  const options = { counterMaxGapMs: 65000, counterRollover: { a: 100000000 } };
+  const limits = parseCounterLimits(options, ["a", "b"], true);
+  assert.deepEqual(limits.get("a"), { maxGapMs: 65000, rollover: 100000000 });
+  assert.deepEqual(limits.get("b"), { maxGapMs: 65000 });
+  assert.throws(() => parseCounterLimits(options, ["b"], true));
+  assert.throws(() => parseCounterLimits(options, ["a"], false));
+  for (const invalid of [0, -1, NaN, true, [], "bad"]) {
+    assert.throws(() => parseCounterLimits({ counterMaxGapMs: invalid }, ["a"], true));
+    assert.throws(() => parseCounterLimits({ ...options, counterRollover: invalid }, ["a"], true));
+  }
+});
+
+test("strict deltas split a wrap once, reject gaps and recover after resets", () => {
+  const at = (seconds: number) => new Date(Date.UTC(2026, 0, 1) + seconds * 1000).toISOString();
+  const run = (pairs: number[][], gap = 65000) => buildBoundaryCounterDeltaResponse(
+    { data: pairs.map(([s,v]) => [at(s!), v, "kWh"]), raw: {
+      columns: [{name:"timestamp",type:"TIMESTAMP"},{name:"numberValue",type:"DOUBLE"},{name:"uom",type:"STRING"}],
+      count: pairs.length,
+    } }, "select", { from: at(0), to: at(120) }, resolveTemporalStrategy(rawSchema, "timestamp"),
+    "numberValue", "uom", 60000, "new-value", null, { maxGapMs: gap, rollover: 100000000 },
+  ).data;
+  assert.deepEqual(run([[0,99999995],[55,99999995],[65,69],[120,69]]), [[at(0),37,"kWh"],[at(60),37,"kWh"]]);
+  assert.deepEqual(run([[0,99999995],[60,69],[120,70]],60000), [[at(0),74,"kWh"],[at(60),1,"kWh"]]);
+  assert.deepEqual(run([[0,99999995],[60,69],[120,70]],59999), []);
+  assert.deepEqual(run([[0,5000],[60,1],[120,3]]), [[at(60),2,"kWh"]]);
+  assert.deepEqual(run([[0,1],[10,2],[60,3],[90,4],[120,5]],30000), [[at(60),2,"kWh"]]);
+  assert.throws(() => run([[0,1],[0,2],[60,4]]));
+  assert.throws(() => run([[0,100000000],[60,4]]));
 });

@@ -62,6 +62,7 @@ import { createPublicKey, randomUUID } from "node:crypto";
 import { request, gql } from "graphql-request";
 import {
   buildBoundaryCounterDeltaResponse,
+  parseCounterLimits,
   buildPathPredicates,
   HttpError as CatchallParameterError,
   captureSessionPredicate,
@@ -477,6 +478,14 @@ const swaggerDoc = {
             description: "History transform: raw rows (default) or query-time counter delta.",
           },
           {
+            name: "counterMaxGapMs", in: "query", schema: { type: "integer", minimum: 1 },
+            description: "Strict bucketed delta. Omit buckets spanning gaps longer than this or unexplained resets.",
+          },
+          {
+            name: "counterRollover", in: "query", schema: { type: "number" },
+            description: "Exclusive register modulus. Requires counterMaxGapMs. Accepts wraps of at most 0.01% of modulus.",
+          },
+          {
             name: "counterResetPolicy",
             in: "query",
             required: false,
@@ -722,6 +731,8 @@ const swaggerDoc = {
                     enum: ["new-value", "null"],
                     description: "Counter reset handling for transform=delta",
                   },
+                  counterMaxGapMs: { type: "integer", minimum: 1, description: "Strict bucketed delta. Omit gaps and unexplained resets. Do not combine with counterResetPolicy." },
+                  counterRollover: { oneOf: [{ type: "number" }, { type: "object", additionalProperties: { type: "number" } }], description: "Positive modulus or map keyed by requested topic. Requires counterMaxGapMs. Maximum wrap step 0.01%." },
                   column: { type: "string", description: "Numeric QuestDB column to sample when the table contains multiple numeric columns" },
                   dedupe: { type: "boolean", description: "Deduplicate rows per interval (default true, default false for transform=delta)" },
                   summaryOnly: { type: "boolean", description: "Return aggregates instead of rows" },
@@ -1035,6 +1046,7 @@ async function handleApiRequest(event: UnsEvents["apiGetEvent"], requestId: stri
     const aggregate = parseAggregateMode(query?.["aggregate"]) ?? DEFAULT_BUCKET_AGGREGATE;
     const requestedMetricColumn = parseOptionalColumnParam(query?.["column"] ?? query?.["metricColumn"], "column");
     const sampledRequested = !summaryOnly && (requestedMaxPoints !== null || requestedBucketMs !== null);
+    const limits = parseCounterLimits(query ?? {}, [topic], sampledRequested && transform === "delta");
     const requestedTimeout = req.headers["x-uns-history-timeout-ms"];
     if (requestedTimeout !== undefined) {
       if (!canInspectRuntime(authenticatedClaims)) throw new HttpError(403, "Administrator role required");
@@ -1128,7 +1140,7 @@ async function handleApiRequest(event: UnsEvents["apiGetEvent"], requestId: stri
           bucketMs,
           aggregate: bucketAggregate,
           transform,
-          ...(transform === "delta" ? { counterResetPolicy } : {}),
+          ...(transform === "delta" ? limits.has(topic) ? { counterLimits: limits.get(topic) } : { counterResetPolicy } : {}),
           metricColumn,
           unitColumn,
           ...(transform === "delta" ? { boundaryMode: "interpolated" as const } : {}),
@@ -1259,6 +1271,7 @@ async function handleApiRequest(event: UnsEvents["apiGetEvent"], requestId: stri
               sampling.bucketMs,
               sampling.counterResetPolicy ?? DEFAULT_COUNTER_RESET_POLICY,
               requestedMetricColumn,
+              limits.get(topic),
             )
           : rawResult;
         const scanRowCount = extractScanRowCount(result.raw);
@@ -1285,7 +1298,7 @@ async function handleApiRequest(event: UnsEvents["apiGetEvent"], requestId: stri
           to: range.to,
           summaryOnly,
           transform,
-          counterResetPolicy: transform === "delta" ? counterResetPolicy : undefined,
+          counterResetPolicy: transform === "delta" && !limits.size ? counterResetPolicy : undefined,
           timeFieldRequested: timeField,
           timeFieldResolved: temporal.mode,
           timeFromColumn: temporal.fromColumn,
@@ -2036,6 +2049,7 @@ async function handleBatchRange(
   const aggregate = parseAggregateMode(body?.aggregate) ?? DEFAULT_BUCKET_AGGREGATE;
   const requestedMetricColumn = parseOptionalColumnParam(body?.column ?? body?.metricColumn, "column");
   const sampledRequested = !summaryOnly && (requestedMaxPoints !== null || requestedBucketMs !== null);
+  const limits = parseCounterLimits(body, topics, sampledRequested && transform === "delta");
   if (entitySelectors.length && summaryOnly) {
     throw new HttpError(400, "entitySelectors do not support summaryOnly until cross-binding aggregation is enabled.");
   }
@@ -2183,7 +2197,7 @@ async function handleBatchRange(
               bucketMs,
               aggregate: bucketAggregate,
               transform,
-              ...(transform === "delta" ? { counterResetPolicy } : {}),
+              ...(transform === "delta" ? limits.has(topic) ? { counterLimits: limits.get(topic) } : { counterResetPolicy } : {}),
               metricColumn,
               unitColumn,
               ...(transform === "delta" ? { boundaryMode: "interpolated" as const } : {}),
@@ -2281,6 +2295,7 @@ async function handleBatchRange(
                 sampling.bucketMs,
                 sampling.counterResetPolicy ?? DEFAULT_COUNTER_RESET_POLICY,
                 requestedMetricColumn,
+                limits.get(topic),
               )
             : rawResult;
           const scanRowCount = extractScanRowCount(result.raw);
@@ -2310,7 +2325,7 @@ async function handleBatchRange(
               to: range.to,
               summaryOnly,
               transform,
-              counterResetPolicy: transform === "delta" ? counterResetPolicy : undefined,
+              counterResetPolicy: transform === "delta" && !limits.size ? counterResetPolicy : undefined,
               rowCount: result.data?.length ?? 0,
               scanRowCount,
               sampling: sampling.mode === "bucketed"
@@ -2411,7 +2426,7 @@ async function handleBatchRange(
       from: requestedRange.from,
       to: requestedRange.to,
       transform,
-      counterResetPolicy: transform === "delta" ? counterResetPolicy : undefined,
+      counterResetPolicy: transform === "delta" && !limits.size ? counterResetPolicy : undefined,
     },
   };
   if (Buffer.byteLength(JSON.stringify(payload), "utf8") > questdb.maxResponseBytes) {
@@ -2717,7 +2732,7 @@ function parseCounterResetPolicy(value: unknown): CounterResetPolicy {
   if (!normalized || normalized === "new-value") return "new-value";
   if (normalized === "null") return "null";
   if (normalized === "rollover") {
-    throw new HttpError(400, "counterResetPolicy=rollover is not supported yet; use new-value or null.");
+    throw new HttpError(400, "For bucket rollover use counterRollover and counterMaxGapMs instead of counterResetPolicy.");
   }
   throw new HttpError(400, "Invalid query param: counterResetPolicy (allowed: new-value|null)");
 }
