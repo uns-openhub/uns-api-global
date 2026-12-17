@@ -415,3 +415,41 @@ keep their existing base-history semantics.
 Enable `catchAll.historyReader` on dedicated instances with unique UNS process names and handover disabled. Configure the matching controller name, version and instance ID under Controller's `unsApiGlobal.historyReaders`. Keep the same data sources and authorization settings on every reader. Sampled GET history requests can use these replicas. The ordinary API instance continues to serve latest values and batch requests.
 
 Built-in Triggers and Captures have been retired. Existing measurements can still be queried by topic and session ID. Before replacing an older runtime, finish active capture sessions and pending audit delivery on that runtime. Check that the older evaluator has stopped before enabling any replacement microservice.
+
+## Reading cumulative meters in fixed intervals
+
+Use `POST /api/catchall/batch/range` to read consumption instead of transferring
+every counter sample to the client. The following request returns up to four
+15-minute energy differences per topic, in the same unit as the register.
+
+```json
+{
+  "topics": ["enterprise/site/area/line/meter/main/import", "enterprise/site/area/line/meter/main/export"],
+  "from": "2026-01-01T10:00:00Z",
+  "to": "2026-01-01T11:00:00Z",
+  "timeField": "timestamp",
+  "transform": "delta",
+  "bucketMs": 900000,
+  "counterMaxGapMs": 65000,
+  "counterRollover": { "enterprise/site/area/line/meter/main/import": 100000000 }
+}
+```
+
+- A positive integer `counterMaxGapMs` enables strict checks for sampled delta
+  queries. A gap **greater** than the limit invalidates every bucket it crosses,
+  even when both bucket boundaries have readings. Missing buckets are omitted.
+  Join series by timestamp and preserve missing values as unknown.
+- Optional `counterRollover` is the exclusive modulus in register units. Pass a
+  single positive number for all requested topics or a map of exact topic names
+  in batch requests. On a single history GET use the numeric query parameter.
+  Only declare a modulus for meters known to wrap. A drop from 99,999,995 to 69
+  with modulus 100,000,000 contributes 74. A corrected step larger than 0.01%
+  of the modulus or a decrease without a modulus breaks continuity. A reset
+  close to wrap may still look like a wrap.
+- The API unwraps before linear interpolation and labels complete buckets by
+  their UTC start. Request through the end of the last desired bucket.
+  Conflicting readings at the same time, changing units or readings outside
+  the register range produce a topic error. Check each result for errors and
+  `stats.sampling.counterLimits` before using the values.
+- Omit both fields for legacy behavior. Strict mode cannot be combined with
+  `counterResetPolicy`. It applies to sampled history only, not latest values.
