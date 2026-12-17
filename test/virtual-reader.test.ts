@@ -13,6 +13,7 @@ const [definition] = bindVirtualAttributes(
       {
         id: "plan",
         description: "Power forecast",
+        expectedIntervalMs: 900000,
         shape: "Table",
         reads: { latest: true, range: true, aggregates: ["avg", "min", "max"] },
         limits: {
