@@ -8,6 +8,7 @@ import {
   HttpError,
   buildBucketSql,
   buildBoundaryCounterDeltaResponse,
+  compactCounterSql,
   buildCounterDeltaBucketSql,
   buildCounterDeltaRawSql,
   buildCounterDeltaSourceSql,
@@ -985,4 +986,88 @@ test("strict deltas split a wrap once, reject gaps and recover after resets", ()
   assert.deepEqual(run([[0,1],[10,2],[60,3],[90,4],[120,5]],30000), [[at(60),2,"kWh"]]);
   assert.throws(() => run([[0,1],[0,2],[60,4]]));
   assert.throws(() => run([[0,100000000],[60,4]]));
+});
+
+test("strict counter SQL summarizes the scoped source only for supported counter types", () => {
+  const source = "SELECT * FROM meters WHERE asset = 'motor'";
+  const temporal = resolveTemporalStrategy(rawSchema, "timestamp");
+  const strict = { maxGapMs: 30000 };
+  const sql = compactCounterSql(source, temporal, "numberValue", "uom", 60000, strict, rawSchema);
+  assert.ok(sql.includes(`FROM (${source})`));
+  assert.match(sql, /lag\(v\) OVER \(ORDER BY ts\)/);
+  assert.match(sql, /GROUP BY bucket, units/);
+  assert.equal(compactCounterSql(source, temporal, "numberValue", "uom", 60000, undefined, rawSchema), source);
+  assert.equal(compactCounterSql(source, temporal, "numberValue", null, 60000, strict,
+    makeSchema([["timestamp", "TIMESTAMP"], ["numberValue", "LONG"]])), source);
+  assert.equal(compactCounterSql(source, temporal, "numberValue", null, 60000, strict,
+    makeSchema([["timestamp", "TIMESTAMP_NS"], ["numberValue", "DOUBLE"]])), source);
+});
+
+test("strict summaries retain interpolation, input row cost and hidden continuity failures", () => {
+  const at = (ms: number) => new Date(ms).toISOString();
+  const run = (data: unknown[][], count = data.length) => buildBoundaryCounterDeltaResponse(
+    { data, raw: { count } }, "select", { from: at(0), to: at(120000) },
+    resolveTemporalStrategy(rawSchema, "timestamp"), "numberValue", "uom", 60000,
+    "new-value", null, { maxGapMs: 30000, rollover: 100000000 }, true,
+  );
+  const first = [0, "kWh", 0, 45000, 99999995, 99999995, 3, 3, 99999995, 99999995, 25000, 0, null, 0];
+  const next = [60000, "kWh", 75000, 95000, 69, 69, 2, 2, 69, 69, 20000, 0, null, 0];
+  const end = [120000, "kWh", 120000, 120000, 69, 69, 1, 1, 69, 69, 0, 0, null, 0];
+  const result = run([first, next, end]);
+  assert.equal(result.raw["count"], 6);
+  assert.deepEqual(result.data, [[at(0), 37, "kWh"], [at(60000), 37, "kWh"]]);
+  const wrap = [0, "kWh", 0, 45000, 99999995, 69, 4, 4, 69, 99999995, 20000, 1, 99999926, 0];
+  assert.deepEqual(run([wrap, next, end]).data, [[at(0), 74, "kWh"], [at(60000), 0, "kWh"]]);
+  const afterBreak = [[at(60000), 0, "kWh"]];
+  assert.deepEqual(run([[...wrap.slice(0, 10), 30001, 1, 99999926, 0], next, end]).data, afterBreak);
+  assert.deepEqual(run([[...wrap.slice(0, 11), 2, 12, 0], next, end]).data, afterBreak);
+  assert.throws(() => run([first, next], 3), { status: 503 });
+  assert.throws(() => run([[...first.slice(0, 13), 1]]), { status: 422 });
+  assert.throws(() => run([first, [60000, "Wh", ...next.slice(2)]]), { status: 422 });
+  assert.throws(() => run([[...first.slice(0, 7), 2, ...first.slice(8)]]), { status: 422 });
+});
+
+test("QuestDB strict summaries match individual readings including failures", {
+  skip: !process.env["HISTORY_TEST_QUESTDB"],
+}, async () => {
+  const url = new URL("/exec", process.env["HISTORY_TEST_QUESTDB"]!);
+  assert.ok(["127.0.0.1", "localhost", "[::1]"].includes(url.hostname));
+  const temporal = resolveTemporalStrategy(rawSchema, "timestamp");
+  const limits = { maxGapMs: 30000, rollover: 100000000 };
+  const epoch = Date.UTC(2026, 0, 1);
+  const range = { from: new Date(epoch).toISOString(), to: new Date(epoch + 120000).toISOString() };
+  type Reading = [number, number | null, string?];
+  const normal: Reading[] = [[0, 1], [20, 12], [40, 24], [60, 26], [80, 40], [100, 45], [120, 49]];
+  async function compare(readings: Reading[], unit: string | null = "uom") {
+    const source = readings.map(([sec, value, uom = "kWh"]) =>
+      `SELECT cast(${(epoch + sec * 1000) * 1000}L as timestamp) timestamp,
+       cast(${value} as double) numberValue, '${uom}' uom`).join(" UNION ALL ");
+    async function read(sql: string) {
+      url.searchParams.set("query", sql);
+      const response = await fetch(url, { signal: AbortSignal.timeout(5000), redirect: "error" });
+      assert.equal(response.status, 200);
+      const { dataset, ...raw } = await response.json() as { dataset: unknown[][]; count: number };
+      try {
+        const result = buildBoundaryCounterDeltaResponse({ data: dataset, raw }, sql, range, temporal,
+          "numberValue", unit, 60000, "new-value", null, limits, sql !== source);
+        assert.equal(result.raw["count"], readings.length);
+        return result.data;
+      } catch (error) {
+        if (error instanceof HttpError && error.status === 422) return error.status;
+        throw error;
+      }
+    }
+    const compact = compactCounterSql(source, temporal, "numberValue", unit, 60000, limits, rawSchema);
+    assert.notEqual(source, compact);
+    assert.deepEqual(await read(compact), await read(source));
+  }
+  await compare(normal);
+  await compare([...normal].reverse(), null);
+  await compare([[0, 99999995], [20, 69], [40, 69], [60, 69]]);
+  await compare([[0, 99999995], [20, 99999995], [45, 99999995], [75, 69], [95, 69], [120, 69]]);
+  await compare([[0, 1], [40, 24], ...normal.slice(3)]);
+  await compare([[0, 1], [20, 23], [30, 4], [40, 12], [60, 30]]);
+  await compare([[0, 1], [0, 2], ...normal.slice(1)]);
+  await compare([[0, 1], [20, 3, "Wh"], ...normal.slice(2)]);
+  for (const bad of [null, -1, 100000000]) await compare([[0, 1], [20, bad], ...normal.slice(2)]);
 });

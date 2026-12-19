@@ -451,5 +451,11 @@ every counter sample to the client. The following request returns up to four
   Conflicting readings at the same time, changing units or readings outside
   the register range produce a topic error. Check each result for errors and
   `stats.sampling.counterLimits` before using the values.
+- For strict timestamp deltas on DOUBLE, INT or SHORT counters, QuestDB
+  returns one summary per nonempty bucket and unit, including boundary
+  readings and continuity checks. Additional readings on either side of the
+  range support interpolation. Each topic is processed separately. The
+  original reading count still applies to `maxScanRows`. Other schemas
+  use the original reading-by-reading calculation.
 - Omit both fields for legacy behavior. Strict mode cannot be combined with
   `counterResetPolicy`. It applies to sampled history only, not latest values.
