@@ -1006,15 +1006,88 @@ function questDbColumn(name: string, type: string): { name: string; type: string
   return { name, type };
 }
 
-function buildCounterBoundarySamples(
+/**
+ * The two readings straddling a boundary suffice for interpolation. Keep
+ * evidence of *all* intervening steps, including resets hidden by later rises.
+ * The input is the ordinary path-filtered, range-padded counter SQL.
+ */
+export function compactCounterSql(
+  source: string, temporal: TemporalStrategy, metric: string, unit: string | null,
+  bucketMs: number, limits: CounterLimits | undefined, schema: Pick<TableSchema, "columnTypes">,
+): string {
+  const clock = temporal.fromColumn;
+  if (!limits || temporal.mode !== "timestamp" || schema.columnTypes.get(clock) !== "TIMESTAMP" ||
+      !["DOUBLE", "INT", "SHORT"].includes(schema.columnTypes.get(metric) ?? "") ||
+      !Number.isSafeInteger(bucketMs) || bucketMs <= 0) return source;
+  const time = quoteIdentifier(clock);
+  // Match JS Date precision before comparing gaps and duplicate timestamps.
+  const uom = unit ? `coalesce(trim(cast(${quoteIdentifier(unit)} as string)), '')` : "''";
+  return `
+    SELECT bucket, units, first(ms), last(ms), first(v), last(v),
+      count(), count(v), min(v), max(v),
+      max(CASE WHEN prev_ms >= bucket THEN ms - prev_ms ELSE 0 END),
+      sum(CASE WHEN prev_ms >= bucket AND v < prev_v THEN 1 ELSE 0 END),
+      min(CASE WHEN prev_ms >= bucket AND v < prev_v THEN prev_v - v END),
+      max(CASE WHEN prev_ms = ms AND prev_v != v THEN 1 ELSE 0 END)
+    FROM (
+      SELECT ms, v, units, ms - ((ms % ${bucketMs} + ${bucketMs}) % ${bucketMs}) AS bucket,
+        lag(ms) OVER (ORDER BY ts) AS prev_ms, lag(v) OVER (ORDER BY ts) AS prev_v
+      FROM (
+        SELECT ${time} AS ts, cast(timestamp_floor('1T', ${time}) as long) / 1000 AS ms,
+          cast(${quoteIdentifier(metric)} as double) AS v, ${uom} AS units
+        FROM (${source})
+      ) ORDER BY ts
+    ) GROUP BY bucket, units ORDER BY bucket`;
+}
+
+type CounterPoint = {
+  timestampMs: number;
+  rawValue: number;
+  uom: string | null;
+  interior?: { gap: number; drops: number; smallestDrop: number };
+};
+
+function expandCounterBuckets(result: QuestDbHistoryResponse, limits: CounterLimits, bucketMs: number) {
+  const points: CounterPoint[] = [];
+  let count = 0;
+  const firstUnit = Array.isArray(result.data[0]) ? result.data[0][1] : undefined;
+  if (result.raw["count"] !== undefined && result.raw["count"] !== result.data.length)
+    throw new HttpError(503, "Incomplete counter summaries.");
+  for (const row of result.data) {
+    if (!Array.isArray(row) || row.length !== 14) throw new HttpError(503, "Invalid counter summary.");
+    const [bucket, unit, start, end, first, last, n, valid, low, high, gap, drops, smallestDrop, conflict] = row;
+    // A unit change splits the group. Reject it before validating the per-unit
+    // span because the preceding sample may belong to a different group.
+    if (unit !== firstUnit) throw new HttpError(422, "Inconsistent counter samples.");
+    if (!Number.isSafeInteger(bucket) || typeof unit !== "string" ||
+        !Number.isSafeInteger(n) || n < 1 || !Number.isSafeInteger(start) || !Number.isSafeInteger(end) ||
+        start < bucket || end < start || end >= bucket + bucketMs ||
+        !Number.isSafeInteger(gap) || gap < 0 || gap > end - start ||
+        !Number.isSafeInteger(drops) || drops < 0 || drops >= n ||
+        (drops && !(Number.isFinite(smallestDrop) && smallestDrop > 0)) ||
+        (conflict !== 0 && conflict !== 1))
+      throw new HttpError(503, "Invalid counter summary.");
+    if (valid !== n || !Number.isFinite(low) || !Number.isFinite(high) || low < 0 ||
+        (limits.rollover !== undefined && high >= limits.rollover)) throw new HttpError(422, "Invalid counter sample.");
+    if (conflict) throw new HttpError(422, "Inconsistent counter samples.");
+    const uom = unit || null;
+    if (!Number.isFinite(first) || !Number.isFinite(last) || (points.length && start <= points.at(-1)!.timestampMs))
+      throw new HttpError(503, "Invalid counter summary.");
+    count += n;
+    points.push({ timestampMs: start, rawValue: first, uom });
+    if (end > start) points.push({ timestampMs: end, rawValue: last, uom, interior: { gap, drops, smallestDrop } });
+  }
+  return { points, count };
+}
+
+function counterPoints(
   rows: Record<string, unknown>[],
   timestampColumn: string,
   metricColumn: string,
   unitColumn: string | null,
-  resetPolicy: CounterResetPolicy,
   limits?: CounterLimits,
-): CounterBoundarySample[] {
-  const baseSamples = rows
+): CounterPoint[] {
+  return rows
     .map(row => {
       const timestampMs = toTimestampMs(row[timestampColumn]);
       const rawValue = toNumber(row[metricColumn]);
@@ -1030,7 +1103,9 @@ function buildCounterBoundarySamples(
     })
     .filter((sample): sample is { timestampMs: number; rawValue: number; uom: string | null } => sample !== null)
     .sort((a, b) => a.timestampMs - b.timestampMs);
+}
 
+function buildCounterBoundarySamples(baseSamples: CounterPoint[], resetPolicy: CounterResetPolicy, limits?: CounterLimits) {
   const samples: CounterBoundarySample[] = [];
   let previousRaw: number | null = null;
   let previousUnwrapped: number | null = null;
@@ -1044,12 +1119,17 @@ function buildCounterBoundarySamples(
       const step = sample.rawValue - prior.rawValue;
       if (prior.uom !== sample.uom || (!elapsed && step !== 0)) throw new HttpError(422, "Inconsistent counter samples.");
       const modulus = limits.rollover;
-      if (elapsed > limits.maxGapMs || (step < 0 && (!modulus || modulus + step > modulus / 10000))) {
+      // An interior spans many readings. Its largest gap and smallest
+      // downward step are the worst cases for continuity and rollover.
+      const gap = sample.interior?.gap ?? elapsed;
+      const drops = sample.interior?.drops ?? (step < 0 ? 1 : 0);
+      const drop = sample.interior?.smallestDrop ?? -step;
+      if (gap > limits.maxGapMs || (drops && (!modulus || modulus - drop > modulus / 10000))) {
         // Never bridge a missing span or an unexplained reset, even inside a bucket.
         segment++;
         offset = 0;
-      } else if (step < 0 && modulus) {
-        offset += modulus;
+      } else if (drops && modulus) {
+        offset += drops * modulus;
       }
     } else if (previousRaw !== null && previousUnwrapped !== null && sample.rawValue < previousRaw) {
       offset = resetPolicy === "new-value"
@@ -1094,15 +1174,6 @@ function interpolateCounterValue(samples: CounterBoundarySample[], timestampMs: 
   return { segment: before.segment, unwrappedValue: before.unwrappedValue + (after.unwrappedValue - before.unwrappedValue) * ratio };
 }
 
-function unitAtOrBefore(samples: CounterBoundarySample[], timestampMs: number): string | null {
-  let unit: string | null = null;
-  for (const sample of samples) {
-    if (sample.timestampMs > timestampMs) break;
-    if (sample.uom) unit = sample.uom;
-  }
-  return unit;
-}
-
 export function buildBoundaryCounterDeltaResponse(
   sourceResult: QuestDbHistoryResponse,
   sourceSql: string,
@@ -1114,6 +1185,7 @@ export function buildBoundaryCounterDeltaResponse(
   resetPolicy: CounterResetPolicy,
   outputMetricColumn: string | null = null,
   limits?: CounterLimits,
+  compact = false,
 ): QuestDbHistoryResponse {
   const fromMs = toTimestampMs(requestedRange.from);
   const toMs = toTimestampMs(requestedRange.to);
@@ -1135,8 +1207,14 @@ export function buildBoundaryCounterDeltaResponse(
   };
   if (fromMs === null || toMs === null || toMs <= fromMs) return { data: [], raw };
 
-  const sourceRows = mapQuestDbRowsToObjects(sourceResult.data, sourceResult.raw);
-  const samples = buildCounterBoundarySamples(sourceRows, temporal.fromColumn, metricColumn, unitColumn, resetPolicy, limits);
+  const summary = compact && limits ? expandCounterBuckets(sourceResult, limits, bucketMs) : null;
+  // maxScanRows applies to input readings, even when only summaries travel over HTTP.
+  if (summary) Object.assign(raw, { count: summary.count });
+  const points = summary?.points ?? counterPoints(mapQuestDbRowsToObjects(sourceResult.data, sourceResult.raw),
+    temporal.fromColumn, metricColumn, unitColumn, limits);
+  const samples = buildCounterBoundarySamples(points, resetPolicy, limits);
+  let unitIndex = 0;
+  let unit: string | null = null;
   const data: unknown[][] = [];
   const firstBucketStartMs = Math.ceil(fromMs / bucketMs) * bucketMs;
 
@@ -1152,7 +1230,9 @@ export function buildBoundaryCounterDeltaResponse(
     const row: unknown[] = [new Date(bucketStartMs).toISOString(), delta];
     if (metricAlias) row.push(delta);
     if (unitColumn) {
-      const unit = unitAtOrBefore(samples, bucketEndMs) ?? unitAtOrBefore(samples, bucketStartMs);
+      while (unitIndex < samples.length && samples[unitIndex]!.timestampMs <= bucketEndMs) {
+        unit = samples[unitIndex++]!.uom ?? unit;
+      }
       row.push(unit);
       if (metricAlias) row.push(unit);
     }

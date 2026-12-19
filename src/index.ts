@@ -62,6 +62,7 @@ import { createPublicKey, randomUUID } from "node:crypto";
 import { request, gql } from "graphql-request";
 import {
   buildBoundaryCounterDeltaResponse,
+  compactCounterSql,
   parseCounterLimits,
   buildPathPredicates,
   HttpError as CatchallParameterError,
@@ -1124,6 +1125,7 @@ async function handleApiRequest(event: UnsEvents["apiGetEvent"], requestId: stri
       const temporal = resolveTemporalStrategy(tableColumns, exportRange ? "timestamp" : timeField);
       const dedupeApplied = canApplyDedupe(dedupeRequested, tableColumns);
       let sampling: HistorySamplingInfo;
+      let compactCounter = false;
       let sql: string;
       let plans: FiveMinutePlan[] = [];
       if (summaryOnly) {
@@ -1146,7 +1148,7 @@ async function handleApiRequest(event: UnsEvents["apiGetEvent"], requestId: stri
           ...(transform === "delta" ? { boundaryMode: "interpolated" as const } : {}),
         };
         if (transform === "delta") {
-          sql = buildSourceSql(
+          const rawSql = buildSourceSql(
             source,
             parsedPath,
             counterBoundarySourceRange(range, bucketMs),
@@ -1155,6 +1157,8 @@ async function handleApiRequest(event: UnsEvents["apiGetEvent"], requestId: stri
             temporal,
             [metricColumn, ...(unitColumn ? [unitColumn] : [])],
           );
+          sql = compactCounterSql(rawSql, temporal, metricColumn, unitColumn, bucketMs, limits.get(topic), tableSchema);
+          compactCounter = sql !== rawSql;
         } else {
           const sourceSql = buildSourceSql(
             source,
@@ -1272,6 +1276,7 @@ async function handleApiRequest(event: UnsEvents["apiGetEvent"], requestId: stri
               sampling.counterResetPolicy ?? DEFAULT_COUNTER_RESET_POLICY,
               requestedMetricColumn,
               limits.get(topic),
+              compactCounter,
             )
           : rawResult;
         const scanRowCount = extractScanRowCount(result.raw);
@@ -2181,6 +2186,7 @@ async function handleBatchRange(
           }
           const temporal = resolveTemporalStrategy(tableColumns, timeField);
           let sampling: HistorySamplingInfo;
+          let compactCounter = false;
           let sql: string;
           if (summaryOnly) {
             sampling = { mode: "summary" };
@@ -2203,7 +2209,7 @@ async function handleBatchRange(
               ...(transform === "delta" ? { boundaryMode: "interpolated" as const } : {}),
             };
             if (transform === "delta") {
-              sql = buildSourceSql(
+              const rawSql = buildSourceSql(
                 source,
                 parsedPath,
                 counterBoundarySourceRange(range, bucketMs),
@@ -2212,6 +2218,8 @@ async function handleBatchRange(
                 temporal,
                 [metricColumn, ...(unitColumn ? [unitColumn] : [])],
               );
+              sql = compactCounterSql(rawSql, temporal, metricColumn, unitColumn, bucketMs, limits.get(topic), tableSchema);
+              compactCounter = sql !== rawSql;
             } else {
               const entitySelector = queryRequest.entitySelectorIndex === null
                 ? null
@@ -2296,6 +2304,7 @@ async function handleBatchRange(
                 sampling.counterResetPolicy ?? DEFAULT_COUNTER_RESET_POLICY,
                 requestedMetricColumn,
                 limits.get(topic),
+                compactCounter,
               )
             : rawResult;
           const scanRowCount = extractScanRowCount(result.raw);
