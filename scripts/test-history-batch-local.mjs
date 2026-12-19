@@ -16,6 +16,7 @@ const root = process.cwd();
 const entry = path.resolve(root, process.env.HISTORY_BATCH_ENTRY ?? "dist/index.js");
 const expectBefore = process.argv.includes("--expect-before");
 const coldParallel = process.argv.includes("--cold-parallel-only");
+const historyReader = process.argv.includes("--history-reader");
 const cacheContention = process.argv.includes("--cache-contention");
 // Zero waiting slots require one path per request: even coalesced schema
 // followers count against the global waiting bound.
@@ -114,13 +115,32 @@ try {
     questdb: { url: quest, username: "synthetic", password: "local-only", defaultLimit: 5, maxLimit: 5, maxLookbackHours: 24, maxScanRows: 20, maxResponseBytes: 1048576, statementTimeoutMs: 5000,
       queryDiagnostics: { maxConcurrent: 4, maxQueued: coldParallel ? 0 : 8, queueTimeoutMs: 1000, failureCooldownMs: 0, deploymentBudget: { totalMaxConcurrent: coldParallel ? 8 : 2, maxInstances: 2 } } },
     dataSources: [{ topic: "enterprise/#", history: true, cache: cacheContention }], lastValueCache: { enabled: cacheContention },
-    catchAll: { apiBasePath: "/api/catchall" },
+    catchAll: historyReader ? { apiBasePath: "/history-read", historyReader: true } : { apiBasePath: "/api/catchall" },
   }));
   api = spawn(process.execPath, [entry], { cwd: tmp, env: { PATH: process.env.PATH, UNS_API_JWT_SECRET: secret }, stdio: ["ignore", "pipe", "pipe"] });
   children.push(api);
   for (const stream of [api.stdout, api.stderr]) stream.on("data", chunk => { apiLogs = (apiLogs + chunk).slice(-100000); const match = /API listening on http:\/\/[^:\s]+:(\d+)/.exec(apiLogs); if (match) apiOrigin = `http://127.0.0.1:${match[1]}`; });
-  await waitFor(async () => api.exitCode !== null ? Promise.reject(Error("Built API exited during startup")) : apiOrigin && (await call("/api/catchall/diagnostics/queries", {}, admin)).status === 200, "built API readiness");
-  if (cacheContention) {
+  await waitFor(async () => api.exitCode !== null ? Promise.reject(Error("Built API exited during startup")) : apiOrigin && (historyReader || (await call("/api/catchall/diagnostics/queries", {}, admin)).status === 200), "built API readiness");
+  if (historyReader) {
+    const post = (path, bearer = reader) => call("/history-read/" + path, {
+      method: "POST", body: JSON.stringify({ ...body, mode: "range" }),
+    }, bearer);
+    for (const route of ["batch", "batch/last"]) {
+      const blocked = await fetch(apiOrigin + "/history-read/" + route, {
+        method: "POST", headers: { authorization: `Bearer ${reader}`, "content-type": "application/json" },
+        body: JSON.stringify({ ...body, mode: "range" }),
+      });
+      assert.equal(blocked.status, 404);
+    }
+    assert.equal((await post("batch/range", denied)).status, 403);
+    assert.equal((await post("batch/range", "invalid")).status, 401);
+    assert.equal(dataCalls, 0);
+    const result = await post("batch/range");
+    assert.equal(result.status, 200);
+    assert.equal(result.body.stats.succeeded, topics.length);
+    assert.deepEqual(result.body.results.map(row => row.topic), topics);
+    console.log("Dedicated reader accepted range only and enforced access before SQL.");
+  } else if (cacheContention) {
     await waitFor(() => dataCalls > 0, "startup cache recovery SQL");
     const lastTopics = Array.from({ length: 20 }, (_, i) => topics[0].replace("point-0", `point-${500 + i}`));
     const latest = call("/api/catchall/batch/last", { method: "POST", body: JSON.stringify({ topics: lastTopics }) });

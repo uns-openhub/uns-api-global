@@ -979,14 +979,19 @@ async function handleApiRequest(event: UnsEvents["apiGetEvent"], requestId: stri
       }
     });
   try {
-    if (historyReader && (req.method !== "GET" || isBatchRequest(req) ||
-        runtimeInspectionKind(normalizeRequestPath(req.path ?? ""), apiBasePath))) {
-      res.status(404).end();
+    if (isBatchRequest(req)) {
+      // Only the explicit range route is historical. The generic batch route
+      // defaults to latest and can also select a mode in its request body.
+      if (historyReader && batchPath(req) !== `${apiBasePath}/batch/range`) {
+        res.status(404).end();
+        return;
+      }
+      await handleBatchRequest(req, res, requestId);
       return;
     }
-    // Intercept POST /api/catchall/batch before the normal GET handler
-    if (isBatchRequest(req)) {
-      await handleBatchRequest(req, res, requestId);
+    if (historyReader && (req.method !== "GET" ||
+        runtimeInspectionKind(normalizeRequestPath(req.path ?? ""), apiBasePath))) {
+      res.status(404).end();
       return;
     }
 
@@ -1605,15 +1610,15 @@ function startCacheSeed(): void {
 // The catch-all route middleware emits apiGetEvent for ALL HTTP methods,
 // so we intercept POST /api/catchall/batch inside the existing handler.
 
-function isBatchRequest(req: any): boolean {
-  // The catch-all middleware emits apiGetEvent for all methods and strips the
-  // base path from req.path. Use originalUrl (which keeps /api/catchall/batch)
-  // and the real HTTP method from the underlying request.
-  const method = String(req?.method ?? "").toUpperCase();
-  if (method !== "POST") return false;
-  const originalUrl = String(req?.originalUrl ?? req?.url ?? "").split("?")[0] ?? "";
-  const normalizedUrl = normalizeRequestPath(originalUrl);
-  // Accept /batch, /batch/last, and /batch/range
+function batchPath(req: UnsEvents["apiGetEvent"]["req"]): string {
+  // Express may already have stripped the base path from req.path.
+  const path = String(req.originalUrl ?? req.url ?? "").split("?")[0] ?? "";
+  return normalizeRequestPath(path);
+}
+
+function isBatchRequest(req: UnsEvents["apiGetEvent"]["req"]): boolean {
+  if (req.method !== "POST") return false;
+  const normalizedUrl = batchPath(req);
   return (
     normalizedUrl === `${apiBasePath}/batch` ||
     normalizedUrl === `${apiBasePath}/batch/last` ||
@@ -1623,8 +1628,7 @@ function isBatchRequest(req: any): boolean {
 
 function resolveBatchMode(req: any, body: any): string {
   // URL-based mode takes priority: /batch/last → "last", /batch/range → "range"
-  const originalUrl = String(req?.originalUrl ?? req?.url ?? "").split("?")[0] ?? "";
-  const normalizedUrl = normalizeRequestPath(originalUrl);
+  const normalizedUrl = batchPath(req);
   if (normalizedUrl.endsWith("/last")) return "last";
   if (normalizedUrl.endsWith("/range")) return "range";
   // Fall back to body mode field
