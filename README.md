@@ -412,7 +412,7 @@ keep their existing base-history semantics.
 
 ### History read replicas
 
-Enable `catchAll.historyReader` on dedicated instances with unique UNS process names and handover disabled. Configure the matching controller name, version and instance ID under Controller's `unsApiGlobal.historyReaders`. Keep the same data sources and authorization settings on every reader. Sampled GET history requests can use these replicas. The ordinary API instance continues to serve latest values and batch requests.
+Enable `catchAll.historyReader` on dedicated instances with unique UNS process names and handover disabled. Configure the matching controller name, version and instance ID under Controller's `unsApiGlobal.historyReaders`. Keep the same data sources and authorization settings on every reader. Sampled GET history and explicit JSON POST `/api/catchall/batch/range` requests can use these replicas. A selected reader handles the whole batch, checks access to every topic and runs the queries within its existing concurrency budget. The ordinary API still owns latest values, `/batch/last` and the mixed-mode `/batch` route. Upgrade all readers before enabling POST routing on the Controllers.
 
 Built-in Triggers and Captures have been retired. Existing measurements can still be queried by topic and session ID. Before replacing an older runtime, finish active capture sessions and pending audit delivery on that runtime. Check that the older evaluator has stopped before enabling any replacement microservice.
 
