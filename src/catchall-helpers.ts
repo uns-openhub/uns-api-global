@@ -1015,29 +1015,136 @@ export function compactCounterSql(
   source: string, temporal: TemporalStrategy, metric: string, unit: string | null,
   bucketMs: number, limits: CounterLimits | undefined, schema: Pick<TableSchema, "columnTypes">,
 ): string {
-  const clock = temporal.fromColumn;
-  if (!limits || temporal.mode !== "timestamp" || schema.columnTypes.get(clock) !== "TIMESTAMP" ||
-      !["DOUBLE", "INT", "SHORT"].includes(schema.columnTypes.get(metric) ?? "") ||
-      !Number.isSafeInteger(bucketMs) || bucketMs <= 0) return source;
+  if (!limits || !supportsCounterSummary(temporal, metric, bucketMs, schema)) return source;
+  return counterSummarySql(source, temporal.fromColumn, metric, unit, bucketMs, false);
+}
+
+function supportsCounterSummary(
+  temporal: TemporalStrategy, metric: string, bucketMs: number, schema: Pick<TableSchema, "columnTypes">,
+): boolean {
+  return temporal.mode === "timestamp" && schema.columnTypes.get(temporal.fromColumn) === "TIMESTAMP" &&
+    ["DOUBLE", "INT", "SHORT"].includes(schema.columnTypes.get(metric) ?? "") &&
+    Number.isSafeInteger(bucketMs) && bucketMs > 0;
+}
+
+function counterSummarySql(
+  source: string, clock: string, metric: string, unit: string | null, bucketMs: number, grouped: boolean,
+): string {
+  const key = grouped ? "__meter, " : "";
+  const partition = grouped ? "PARTITION BY __meter " : "";
   const time = quoteIdentifier(clock);
   // Match JS Date precision before comparing gaps and duplicate timestamps.
   const uom = unit ? `coalesce(trim(cast(${quoteIdentifier(unit)} as string)), '')` : "''";
   return `
-    SELECT bucket, units, first(ms), last(ms), first(v), last(v),
+    SELECT ${key}bucket, units, first(ms), last(ms), first(v), last(v),
       count(), count(v), min(v), max(v),
       max(CASE WHEN prev_ms >= bucket THEN ms - prev_ms ELSE 0 END),
       sum(CASE WHEN prev_ms >= bucket AND v < prev_v THEN 1 ELSE 0 END),
       min(CASE WHEN prev_ms >= bucket AND v < prev_v THEN prev_v - v END),
       max(CASE WHEN prev_ms = ms AND prev_v != v THEN 1 ELSE 0 END)
     FROM (
-      SELECT ms, v, units, ms - ((ms % ${bucketMs} + ${bucketMs}) % ${bucketMs}) AS bucket,
-        lag(ms) OVER (ORDER BY ts) AS prev_ms, lag(v) OVER (ORDER BY ts) AS prev_v
+      SELECT ${key}ms, v, units, ms - ((ms % ${bucketMs} + ${bucketMs}) % ${bucketMs}) AS bucket,
+        lag(ms) OVER (${partition}ORDER BY ts) AS prev_ms, lag(v) OVER (${partition}ORDER BY ts) AS prev_v
       FROM (
-        SELECT ${time} AS ts, cast(timestamp_floor('1T', ${time}) as long) / 1000 AS ms,
+        SELECT ${key}${time} AS ts, cast(timestamp_floor('1T', ${time}) as long) / 1000 AS ms,
           cast(${quoteIdentifier(metric)} as double) AS v, ${uom} AS units
         FROM (${source})
       ) ORDER BY ts
-    ) GROUP BY bucket, units ORDER BY bucket`;
+    ) GROUP BY ${key}bucket, units ORDER BY bucket`;
+}
+
+const MAX_COUNTER_GROUP = 8;
+type CounterMember = { topic: string; path: ParsedPath; metric: string; unit: string | null };
+export type CounterRead = { schema: TableSchema; sql: string; read: () => Promise<QuestDbHistoryResponse> };
+
+/** Request-local, lazy reads: even with a single available worker, the
+ * first member starts the query. All others share its result or failure. */
+export function planCounterReads(
+  table: string, counters: CounterMember[], range: TimeRange, temporal: TemporalStrategy,
+  bucketMs: number, schema: TableSchema, query: (sql: string) => Promise<QuestDbHistoryResponse>,
+): Map<string, CounterRead> {
+  const reads = new Map<string, CounterRead>();
+  const compatible = new Map<string, CounterMember[]>();
+  for (const counter of counters) {
+    const key = JSON.stringify([counter.metric, counter.unit]);
+    if (!compatible.has(key)) compatible.set(key, []);
+    compatible.get(key)!.push(counter);
+  }
+  for (const members of compatible.values()) {
+    for (let i = 0; i < members.length; i += MAX_COUNTER_GROUP) {
+      const chunk = members.slice(i, i + MAX_COUNTER_GROUP);
+      const { metric, unit } = chunk[0]!;
+      const paths = chunk.map(member => member.path);
+      const sql = groupedCounterSql(table, paths, range, temporal, metric, unit, bucketMs, schema);
+      if (!sql) continue;
+      let pending: Promise<QuestDbHistoryResponse[]> | undefined;
+      chunk.forEach(({ topic }, index) => reads.set(topic, {
+        schema, sql,
+        async read() {
+          pending ??= query(sql).then(result => splitCounterSummaries(result, paths.map(path => path.fullPath)));
+          return (await pending)[index]!;
+        },
+      }));
+    }
+  }
+  return reads;
+}
+
+/** One bounded scan for independent, already authorized counters. Only
+ * merge disjoint paths. A missing legacy column can make two paths match
+ * the same row, in which case the single-path queries remain authoritative.
+ */
+function groupedCounterSql(
+  table: string, paths: ParsedPath[], range: TimeRange, temporal: TemporalStrategy,
+  metric: string, unit: string | null, bucketMs: number, schema: TableSchema,
+): string | null {
+  if (!supportsCounterSummary(temporal, metric, bucketMs, schema)) return null;
+  const legacy = new Set(schema.columns);
+  legacy.delete("fullTopic");
+  if (paths.length < 2 || paths.length > MAX_COUNTER_GROUP || paths.some(p => p.captureSessionId || !p.fullPath) ||
+      new Set(paths.map(p => p.fullPath)).size !== paths.length ||
+      [metric, unit, temporal.fromColumn].some(c => c?.toLowerCase() === "__meter")) return null;
+  const keys = ["topic", "asset", "objectType", "objectId", "attribute"] as const;
+  const available = keys.filter(k => legacy.has(k));
+  if (paths.some(p => available.some(k => !p[k]))) return null;
+  const exact = schema.columns.has("fullTopic");
+  if (!available.length && !exact) return null;
+  const predicates = available.length ? paths.map(p => buildPathPredicates(p, legacy).join(" AND ")) : [];
+  if (new Set(predicates).size !== predicates.length) return null;
+
+  // Use the same fullTopic priority as buildPathPredicates, including the
+  // NULL-only legacy fallback. Do not mix samples in lag() or in first/last.
+  const names = paths.map(p => escapeLiteral(p.fullPath));
+  const fallback = predicates.length
+    ? `CASE ${predicates.map((p, i) => `WHEN ${p} THEN ${names[i]}`).join(" ")} END`
+    : null;
+  const selector = !exact ? fallback : fallback ? `coalesce("fullTopic", ${fallback})` : '"fullTopic"';
+  // Keep the predicate on the base table so QuestDB can use Async Filter.
+  const filters = exact ? [`"fullTopic" IN (${names.join(", ")})`] : [];
+  if (fallback) filters.push(`(${exact ? '"fullTopic" IS NULL AND ' : ''}(${predicates.map(p => `(${p})`).join(" OR ")}))`);
+  const where = buildWhere({ fullPath: "" }, counterBoundarySourceRange(range, bucketMs), temporal, schema);
+  if (!where) return null;
+  const fields = [temporal.fromColumn, metric, ...(unit ? [unit] : [])].map(quoteIdentifier).join(", ");
+  const source = `SELECT ${fields}, ${selector} AS __meter
+    FROM ${historyTableRelation(table)} WHERE (${filters.join(" OR ")}) AND ${where}`;
+  const sql = counterSummarySql(source, temporal.fromColumn, metric, unit, bucketMs, true);
+  // /exec uses GET. Leave room for the rest of the HTTP request headers.
+  return new URLSearchParams({ query: sql }).toString().length <= 12000 ? sql : null;
+}
+
+function splitCounterSummaries(result: QuestDbHistoryResponse, topics: string[]): QuestDbHistoryResponse[] {
+  if (result.raw["count"] !== result.data.length) throw new HttpError(503, "Incomplete counter summaries.");
+  const parts = new Map<string, unknown[]>(topics.map(topic => [topic, []]));
+  for (const row of result.data) {
+    if (!Array.isArray(row) || row.length !== 15) throw new HttpError(503, "Invalid counter summary.");
+    const part = parts.get(row[0]);
+    if (!part) throw new HttpError(503, "Invalid counter group.");
+    part.push(row.slice(1));
+  }
+  return topics.map(topic => {
+    const data = parts.get(topic)!;
+    return { data, raw: { count: data.length } };
+  });
 }
 
 type CounterPoint = {

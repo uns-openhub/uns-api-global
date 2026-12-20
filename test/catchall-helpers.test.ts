@@ -9,6 +9,7 @@ import {
   buildBucketSql,
   buildBoundaryCounterDeltaResponse,
   compactCounterSql,
+  planCounterReads,
   buildCounterDeltaBucketSql,
   buildCounterDeltaRawSql,
   buildCounterDeltaSourceSql,
@@ -1070,4 +1071,96 @@ test("QuestDB strict summaries match individual readings including failures", {
   await compare([[0, 1], [0, 2], ...normal.slice(1)]);
   await compare([[0, 1], [20, 3, "Wh"], ...normal.slice(2)]);
   for (const bad of [null, -1, 100000000]) await compare([[0, 1], [20, bad], ...normal.slice(2)]);
+});
+
+const batchSchema = makeSchema([
+  ["timestamp", "TIMESTAMP"], ["numberValue", "DOUBLE"], ["uom"], ["fullTopic"], ["objectId"],
+]);
+const batchClock = resolveTemporalStrategy(batchSchema, "timestamp");
+const batchRange = { from: "2026-01-01T00:00:00.000Z", to: "2026-01-01T00:02:00.000Z" };
+function meter(id: string) {
+  const topic = `enterprise/site/area/line/panel/equipment/${id}/energy`;
+  return { topic, path: parseUnsPath(topic), metric: "numberValue", unit: "uom" };
+}
+
+test("strict counter groups share one bounded read and preserve topic order and empty results", async () => {
+  const meters = Array.from({ length: 10 }, (_, i) => meter(String(i)));
+  let calls = 0;
+  const reads = planCounterReads("meters", meters, batchRange, batchClock, 60000, batchSchema, async sql => {
+    calls++;
+    assert.match(sql, /PARTITION BY __meter ORDER BY ts/);
+    const data = meters.filter(m => sql.includes("'" + m.topic + "'") && m !== meters[2])
+      .reverse().map(m => [m.topic, ...Array(14).fill(m.path.objectId)]);
+    return { data, raw: { count: data.length } };
+  });
+  assert.equal(calls, 0);
+  const responses = await Promise.all(meters.map(m => reads.get(m.topic)!.read()));
+  assert.equal(calls, 2);
+  responses.forEach(({ data, raw }, i) => {
+    assert.deepEqual(data, i === 2 ? [] : [Array(14).fill(String(i))]);
+    assert.equal(raw["count"], data.length);
+  });
+});
+
+test("incompatible columns, overlapping paths and unsupported types keep single reads", () => {
+  const a = meter("a"), b = meter("b");
+  const plan = (other: typeof b, schema = batchSchema) => planCounterReads(
+    "meters", [a, other], batchRange, batchClock, 60000, schema, async () => assert.fail(),
+  );
+  assert.equal(plan({ ...b, metric: "other" }).size, 0);
+  assert.equal(plan({ ...b, unit: "other" }).size, 0);
+  assert.equal(plan(a).size, 0);
+  assert.equal(plan({ ...b, path: { ...b.path, captureSessionId: "test" } }).size, 0);
+  assert.equal(plan(b, makeSchema([["timestamp", "TIMESTAMP"], ["numberValue", "LONG"], ["fullTopic"]])).size, 0);
+  assert.equal(plan(b, makeSchema([["timestamp", "TIMESTAMP"], ["numberValue", "DOUBLE"], ["attribute"]])).size, 0);
+  assert.equal(plan(meter("x".repeat(15000))).size, 0);
+});
+
+test("invalid or incomplete counter groups fail together without replaying the SQL", async () => {
+  const a = meter("a"), b = meter("b");
+  for (const data of [[], [[a.topic]], [["unrequested", ...Array(14).fill(0)]]]) {
+    let calls = 0;
+    const reads = planCounterReads("meters", [a, b], batchRange, batchClock, 60000, batchSchema, async () => {
+      calls++;
+      return { data, raw: { count: 1 } };
+    });
+    for (const read of reads.values()) await assert.rejects(read.read(), { status: 503 });
+    assert.equal(calls, 1);
+  }
+});
+
+test("QuestDB grouped deltas isolate simultaneous counters and prefer fullTopic over legacy paths", {
+  skip: !process.env["HISTORY_TEST_QUESTDB"],
+}, async () => {
+  const url = new URL("/exec", process.env["HISTORY_TEST_QUESTDB"]!);
+  assert.ok(["127.0.0.1", "localhost", "[::1]"].includes(url.hostname));
+  const a = meter("a"), b = meter("b");
+  const sample = (second: number, id: string, value: number, topic: string | null) =>
+    `SELECT cast(${(Date.parse(batchRange.from) + second * 1000) * 1000}L as timestamp) timestamp,
+     cast(${value} as double) numberValue, 'kWh' uom, '${id}' objectId,
+     cast(${topic ? escapeLiteral(topic) : "null"} as varchar) fullTopic`;
+  const source = [
+    sample(0, "a", 99999995, a.topic), sample(0, "b", 100, b.topic),
+    sample(30, "a", 888, meter("unrequested").topic),
+    sample(60, "a", 69, null), sample(60, "a", 110, b.topic),
+    sample(120, "b", 75, a.topic), sample(120, "b", 122, null),
+  ].join(" UNION ALL ");
+  const reads = planCounterReads("meters", [a, b], batchRange, batchClock, 60000, batchSchema, async sql => {
+    url.searchParams.set("query", sql.replace('"meters"', "(" + source + ")"));
+    const response = await fetch(url, { signal: AbortSignal.timeout(5000), redirect: "error" });
+    const { dataset, ...raw } = await response.json() as { dataset: unknown[][]; count: number; error?: string };
+    assert.equal(response.status, 200, raw.error);
+    return { data: dataset, raw };
+  });
+  for (const m of [a, b]) {
+    const read = reads.get(m.topic)!;
+    const result = buildBoundaryCounterDeltaResponse(await read.read(), read.sql, batchRange, batchClock,
+      "numberValue", "uom", 60000, "new-value", null,
+      m === a ? { maxGapMs: 60000, rollover: 100000000 } : { maxGapMs: 60000 }, true);
+    assert.equal(result.raw["count"], 3);
+    assert.deepEqual(result.data, [
+      [batchRange.from, m === a ? 74 : 10, "kWh"],
+      ["2026-01-01T00:01:00.000Z", m === a ? 6 : 12, "kWh"],
+    ]);
+  }
 });
