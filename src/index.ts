@@ -11,7 +11,7 @@ import { parseBindingConsistency } from "./catchall-helpers.js";
 import { RouteOwnerRegistration, routeRegistrationEnvironment } from "./route-owner-registration.js";
 import { authorizationStatusForConfig, AuthorizationStatusError } from "./authorization-status.js";
 import { authorizeBearer, canInspectRuntime } from "./authorize-bearer.js";
-import { resolveQueryDeploymentBudget } from "./query-deployment-budget.js";
+import { resolveQueryConcurrency } from "./query-deployment-budget.js";
 import * as apiRequestLogging from "@uns-kit/api/request-log.js";
 import { requireSafeRequestLogging } from "./query-diagnostics-prerequisites.js";
 import { QueryDiagnostics, QueryWorkloadError } from "./query-diagnostics.js";
@@ -168,10 +168,7 @@ if (historyReader && (config.uns.handover !== false || config.uns.handoverProtoc
   throw new Error("A history reader requires its own process name, /history-read base path and disabled handover.");
 }
 const verifiedRequestClaims = new WeakMap<object, JwtClaims>();
-const queryBudget = resolveQueryDeploymentBudget(questdb.queryDiagnostics);
-// Identical cold-schema reads also consume coalesced waiting slots. Keep
-// those followers within the waiting bound, including maxQueued=0.
-const historyRequestConcurrency = Math.min(4, queryBudget.maxConcurrent, questdb.queryDiagnostics.maxQueued + 1);
+const { queryBudget, historyRequestConcurrency } = resolveQueryConcurrency(questdb.queryDiagnostics, historyReader);
 const queryDiagnostics = new QueryDiagnostics({
   ...questdb.queryDiagnostics,
   ...queryBudget,

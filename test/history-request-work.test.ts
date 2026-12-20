@@ -5,8 +5,36 @@ import { once } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
 import { mapHistoryRequests } from "../src/history-request-work.js";
 import { QueryDiagnostics, QueryWorkloadError } from "../src/query-diagnostics.js";
-import { resolveQueryDeploymentBudget } from "../src/query-deployment-budget.js";
+import { projectExtrasSchema } from "../src/config/project.config.extension.js";
+import { resolveQueryConcurrency, resolveQueryDeploymentBudget } from "../src/query-deployment-budget.js";
 import { queryQuestDbHttp } from "../src/questdb-http.js";
+
+test("history readers default to six concurrent reads and respect configured limits", async () => {
+  const schema = projectExtrasSchema.shape.questdb.shape.queryDiagnostics;
+  const defaults = schema.parse(undefined);
+  assert.equal(resolveQueryConcurrency(defaults, false).queryBudget.maxConcurrent, 4);
+  assert.equal(resolveQueryConcurrency(defaults, true).queryBudget.maxConcurrent, 6);
+  for (const [settings, expected] of [
+    [{ deploymentBudget: { totalMaxConcurrent: 12, maxInstances: 2 } }, 6],
+    [{ maxConcurrent: 8 }, 8],
+    [{ maxConcurrent: 3 }, 3],
+    [{ deploymentBudget: { totalMaxConcurrent: 5, maxInstances: 2 } }, 2],
+    [{ maxQueued: 1 }, 2],
+    [{ maxQueued: 0 }, 1],
+  ] as const) {
+    const { historyRequestConcurrency } = resolveQueryConcurrency(schema.parse(settings), true);
+    let active = 0, peak = 0;
+    const items = Array.from({ length: 10 }, (_, i) => i);
+    const result = await mapHistoryRequests(items, historyRequestConcurrency, async item => {
+      peak = Math.max(peak, ++active);
+      await Promise.resolve();
+      active--;
+      return item;
+    });
+    assert.equal(peak, expected);
+    assert.deepEqual(result, items);
+  }
+});
 
 test("eight HTTP history reads retain order and tuples under a one-slot deployment allocation", async (t) => {
   let active = 0, peak = 0;

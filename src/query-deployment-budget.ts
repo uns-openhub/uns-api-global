@@ -10,6 +10,20 @@ export interface QueryBudgetPlan extends DeploymentBudget {
   observedProcessCount: null;
 }
 
+export function resolveQueryConcurrency(options: {
+  maxConcurrent?: number | undefined;
+  maxQueued: number;
+  deploymentBudget?: DeploymentBudget | undefined;
+}, historyReader: boolean) {
+  const queryBudget = resolveQueryDeploymentBudget({
+    ...options,
+    maxConcurrent: options.maxConcurrent ?? (historyReader ? 6 : 4),
+  });
+  // Identical cold-schema reads consume waiting slots for all but the leader.
+  const historyRequestConcurrency = Math.min(queryBudget.maxConcurrent, options.maxQueued + 1);
+  return { queryBudget, historyRequestConcurrency };
+}
+
 /** Conservative static allocation; it neither discovers nor leases API instances. */
 export function resolveQueryDeploymentBudget(options: {
   maxConcurrent: number; maxQueued: number; deploymentBudget?: DeploymentBudget | undefined;

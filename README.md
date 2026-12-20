@@ -414,6 +414,29 @@ keep their existing base-history semantics.
 
 Enable `catchAll.historyReader` on dedicated instances with unique UNS process names and handover disabled. Configure the matching controller name, version and instance ID under Controller's `unsApiGlobal.historyReaders`. Keep the same data sources and authorization settings on every reader. Sampled GET history and explicit JSON POST `/api/catchall/batch/range` requests can use these replicas. A selected reader handles the whole batch, checks access to every topic and runs the queries within its existing concurrency budget. The ordinary API still owns latest values, `/batch/last` and the mixed-mode `/batch` route. Upgrade all readers before enabling POST routing on the Controllers.
 
+By default, each dedicated history reader can run six QuestDB queries at once.
+The ordinary API defaults to four. An explicit `questdb.queryDiagnostics.maxConcurrent`
+overrides the default. All requests in the process share the available slots.
+A single batch can use up to the effective process limit or `maxQueued + 1`,
+whichever is smaller, so concurrent lookups of the same schema can wait safely.
+
+For two dedicated readers with a shared allocation of twelve queries, set the
+following fields on **each** reader. Existing configurations with lower limits
+keep those limits until you change them. Include any additional processes using
+the same allocation in `maxInstances` and size the total for your database.
+
+```json
+{
+  "questdb": {
+    "queryDiagnostics": {
+      "maxConcurrent": 6,
+      "maxQueued": 8,
+      "deploymentBudget": { "totalMaxConcurrent": 12, "maxInstances": 2 }
+    }
+  }
+}
+```
+
 Built-in Triggers and Captures have been retired. Existing measurements can still be queried by topic and session ID. Before replacing an older runtime, finish active capture sessions and pending audit delivery on that runtime. Check that the older evaluator has stopped before enabling any replacement microservice.
 
 ## Reading cumulative meters in fixed intervals
