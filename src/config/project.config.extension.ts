@@ -73,8 +73,8 @@ export const projectExtrasSchema = z.object({
           .int()
           .min(1)
           .max(64)
-          .default(4)
-          .describe("Maximum simultaneous QuestDB queries in this API process"),
+          .optional()
+          .describe("Maximum simultaneous QuestDB queries per process. Defaults to 6 for history readers and 4 for the ordinary API."),
         maxQueued: z
           .number()
           .int()
@@ -99,7 +99,6 @@ export const projectExtrasSchema = z.object({
       .default({
         databaseLabel: "questdb",
         failureCooldownMs: 5000,
-        maxConcurrent: 4,
         maxQueued: 64,
         queueTimeoutMs: 1000,
         slowQueryMs: 1000,

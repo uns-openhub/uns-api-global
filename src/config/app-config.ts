@@ -173,8 +173,8 @@ export interface ProjectAppConfig {
                 totalMaxConcurrent: number;
                 maxInstances: number;
             } | undefined;
-            /** Maximum simultaneous QuestDB queries in this API process */
-            maxConcurrent?: number;
+            /** Maximum simultaneous QuestDB queries per process. Defaults to 6 for history readers and 4 for the ordinary API. */
+            maxConcurrent?: number | undefined;
             /** Bounded waiting queue; excess work returns 503 */
             maxQueued?: number;
             /** Maximum queue wait before 503 */
