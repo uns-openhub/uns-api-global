@@ -63,6 +63,8 @@ import { request, gql } from "graphql-request";
 import {
   buildBoundaryCounterDeltaResponse,
   compactCounterSql,
+  planCounterReads,
+  type CounterRead,
   parseCounterLimits,
   buildPathPredicates,
   HttpError as CatchallParameterError,
@@ -2134,6 +2136,59 @@ async function handleBatchRange(
   ];
 
   const sources = await virtualReader?.resolve(queryRequests.map(r => r.topic), bearer, signal);
+  async function selectHistory(topic: string) {
+    const tableFromDataSource = resolveTablePrefix(dataSources, topic);
+    const mappings = await resolveHistoryFromController(topic, { controllerGraphqlUrl, tokenProvider: controllerTokenProvider });
+    const candidateTables = tableFromDataSource ? [tableFromDataSource] : validateHistoryMappings(mappings);
+    return { tableFromDataSource, mappings, candidateTables };
+  }
+
+  // Plan only strict counter batches. Resolve every path independently before
+  // grouping, and keep the query promise local to this authorized request.
+  const selections = new Map<string, Awaited<ReturnType<typeof selectHistory>>>();
+  const planningErrors = new Map<string, unknown>();
+  const groups = new Map<string, CounterRead>();
+  if (limits.size > 1 && !dedupeRequested && !captureSessionId) {
+    const stored = topics.filter(topic => !sources?.has(topic));
+    const bucketMs = requestedBucketMs ?? deriveBucketMs(requestedRange, requestedMaxPoints!);
+    await mapHistoryRequests(stored, historyRequestConcurrency, async topic => {
+      try {
+        selections.set(topic, await selectHistory(topic));
+      } catch (error) {
+        planningErrors.set(topic, error);
+      }
+    }, signal);
+    const byTable = new Map<string, string[]>();
+    for (const topic of stored) {
+      const tables = selections.get(topic)?.candidateTables;
+      if (tables?.length !== 1) continue;
+      const table = tables[0]!;
+      if (!byTable.has(table)) byTable.set(table, []);
+      byTable.get(table)!.push(topic);
+    }
+    await mapHistoryRequests([...byTable], historyRequestConcurrency, async ([table, members]) => {
+      if (members.length < 2) return;
+      try {
+        const schema = await readHistory([table], "schema", () => getTableSchema(questdb, table, signal));
+        const temporal = resolveTemporalStrategy(schema.columns, timeField);
+        const counters = members.flatMap(topic => {
+          try {
+            const path = parseUnsPath(topic);
+            const metric = resolveMetricColumn(schema, path, requestedMetricColumn);
+            return [{ topic, path, metric, unit: resolveUnitColumn(schema, metric) }];
+          } catch (error) {
+            planningErrors.set(topic, error);
+            return [];
+          }
+        });
+        const reads = planCounterReads(table, counters, requestedRange, temporal, bucketMs, schema,
+          sql => readHistory([table], "query", () => queryQuestDb(questdb, sql, signal)));
+        for (const [topic, read] of reads) groups.set(topic, read);
+      } catch (error) {
+        for (const topic of members) planningErrors.set(topic, error);
+      }
+    }, signal);
+  }
   // Resolve paths in bounded parallel work using the effective deployment
   // allocation. Each path reads schemas serially to avoid nested fan-out.
   // A batch must not exhaust its own shared query waiting budget.
@@ -2157,9 +2212,8 @@ async function handleBatchRange(
           });
           return {...queryRequest, ...result};
         }
-        const tableFromDataSource = resolveTablePrefix(dataSources, topic);
-        const mappings = await resolveHistoryFromController(topic, { controllerGraphqlUrl, tokenProvider: controllerTokenProvider });
-        const candidateTables = tableFromDataSource ? [tableFromDataSource] : validateHistoryMappings(mappings);
+        if (planningErrors.has(topic)) throw planningErrors.get(topic);
+        const { tableFromDataSource, mappings, candidateTables } = selections.get(topic) ?? await selectHistory(topic);
         if (!candidateTables.length) {
           return {
             ...queryRequest,
@@ -2176,7 +2230,11 @@ async function handleBatchRange(
         return await readAvailableHistory({
           tables: candidateTables, mappings, allowMissingRetained: !tableFromDataSource && transform !== "delta", signal,
         }, async (tables, missingTables) => {
-          const { source, schema: tableSchema } = combineHistorySchemas(tables, await mapHistoryRequests(tables, 1, name => readHistory([name], "schema", () => getTableSchema(questdb, name, signal)), signal), mappings);
+          const group = groups.get(topic);
+          const { source, schema: tableSchema } = group
+            ? { source: tables[0]!, schema: group.schema }
+            : combineHistorySchemas(tables, await mapHistoryRequests(tables, 1, name =>
+                readHistory([name], "schema", () => getTableSchema(questdb, name, signal)), signal), mappings);
           assertHistoryTransform(source, transform);
           const tableColumns = tableSchema.columns;
           const entityStorage = detectEntityStorageSchema(tableColumns);
@@ -2209,7 +2267,10 @@ async function handleBatchRange(
               unitColumn,
               ...(transform === "delta" ? { boundaryMode: "interpolated" as const } : {}),
             };
-            if (transform === "delta") {
+            if (group) {
+              sql = group.sql;
+              compactCounter = true;
+            } else if (transform === "delta") {
               const rawSql = buildSourceSql(
                 source,
                 parsedPath,
@@ -2292,7 +2353,7 @@ async function handleBatchRange(
             }
           }
 
-          const rawResult = await readHistory(tables, "query", () => queryQuestDb(questdb, sql, signal));
+          const rawResult = group ? await group.read() : await readHistory(tables, "query", () => queryQuestDb(questdb, sql, signal));
           const result = sampling.mode === "bucketed" && sampling.transform === "delta"
             ? buildBoundaryCounterDeltaResponse(
                 rawResult,

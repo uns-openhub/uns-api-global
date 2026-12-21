@@ -477,8 +477,11 @@ every counter sample to the client. The following request returns up to four
 - For strict timestamp deltas on DOUBLE, INT or SHORT counters, QuestDB
   returns one summary per nonempty bucket and unit, including boundary
   readings and continuity checks. Additional readings on either side of the
-  range support interpolation. Each topic is processed separately. The
-  original reading count still applies to `maxScanRows`. Other schemas
-  use the original reading-by-reading calculation.
+  range support interpolation. For a strict batch, up to eight authorized
+  topics with the same single table, metric and unit column can share one
+  SQL read. Windows, rollover, gap checks and the original reading count
+  for `maxScanRows` remain per topic. Ambiguous legacy paths, deduplication
+  and session filters keep separate reads. Other schemas use the original
+  reading-by-reading calculation.
 - Omit both fields for legacy behavior. Strict mode cannot be combined with
   `counterResetPolicy`. It applies to sampled history only, not latest values.
