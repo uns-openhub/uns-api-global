@@ -303,6 +303,8 @@ export interface ProjectAppConfig {
     lastValueCache?: {
         /** Enable MQTT subscription and in-memory last-value cache for batch queries */
         enabled?: boolean;
+        /** Preload last values for all eligible topics from QuestDB on startup or activation (default off). MQTT and on-demand lookup work independently. */
+        seedOnStartup?: boolean | undefined;
         /** Interval for refreshing active topic subscriptions from controller (ms) */
         topicRefreshIntervalMs?: number;
         /** Evict cache entries not updated within this TTL (ms, default 24h) */

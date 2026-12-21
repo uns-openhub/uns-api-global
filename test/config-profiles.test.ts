@@ -30,3 +30,12 @@ test("configuration profiles are schema-valid and topology-specific", () => {
     assert.equal("password" in config.uns, false);
   }
 });
+
+test("MQTT caching does not opt into a startup scan", () => {
+  const cache = projectExtrasSchema.shape.lastValueCache;
+  const mqtt = cache.parse({enabled: true});
+  assert.equal(mqtt.enabled, true);
+  assert.equal(mqtt.seedOnStartup, undefined);
+  assert.equal(cache.parse({enabled: true, seedOnStartup: true}).seedOnStartup, true);
+  assert.equal(cache.safeParse({enabled: true, seedOnStartup: "false"}).success, false);
+});

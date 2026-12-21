@@ -39,11 +39,12 @@ export function buildLatestHistorySql(
   topic: string,
   schema: TableSchema,
   temporal: TemporalStrategy,
+  before?: string,
 ): string {
   const inner = buildSourceSql(
     source,
     parseUnsPath(topic),
-    {},
+    before === undefined ? {} : { to: before, toExclusive: true },
     false,
     schema,
     temporal,
@@ -69,6 +70,30 @@ function timestampOrder(value: unknown): bigint {
     BigInt(Math.floor(ms / 1000)) * 1_000_000_000n +
     BigInt(fraction.padEnd(9, "0").slice(0, 9))
   );
+}
+
+/** Keep sub-millisecond digits when normalizing a live event time for QuestDB. */
+export function counterCutoff(timestamp: string): string | null {
+  const match = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(\.\d{1,9})?(Z|[+-]\d{2}:?\d{2})$/.exec(timestamp);
+  if (!match) return null;
+  const ms = Date.parse(timestamp);
+  if (!Number.isFinite(ms)) return null;
+  return new Date(ms).toISOString().slice(0, 19) + (match[2] ?? "") + "Z";
+}
+
+export function previousCounterReading(
+  before: string,
+  unit: string | null,
+  reading: {
+    timestamp: string;
+    uom: string | null;
+    packetShape?: "data" | "table";
+    counter?: { absoluteValue: number } | undefined;
+  },
+) {
+  if (reading.packetShape !== "data" || !reading.counter || reading.uom !== unit ||
+      timestampOrder(reading.timestamp) >= timestampOrder(before)) return null;
+  return { previousValue: reading.counter.absoluteValue, previousTimestamp: reading.timestamp };
 }
 
 const tableMetadata = new Set([
@@ -300,11 +325,14 @@ export class LatestLookupCoordinator<T> {
   async run(
     topic: string,
     load: (signal: AbortSignal) => Promise<T | null>,
+    before?: string,
   ): Promise<T | null> {
     // A cache-only source must not lease recovery/SQL work, including during
     // startup seeding. The normal live cache remains independent of this gate.
     if (this.options.canLoad?.(topic) === false) return null;
-    const pending = this.pending.get(topic);
+    // A latest lookup and a predecessor lookup must never share results or cooldowns.
+    const key = JSON.stringify([topic, before]);
+    const pending = this.pending.get(key);
     if (pending) {
       if (this.waiters >= (this.options.maxWaiters ?? 64)) {
         this.options.onThrottle?.();
@@ -321,7 +349,7 @@ export class LatestLookupCoordinator<T> {
       }
     }
     const now = (this.options.now ?? Date.now)();
-    const previous = this.failures.get(topic);
+    const previous = this.failures.get(key);
     if (previous && now - previous.at < (this.options.cooldownMs ?? 5_000)) {
       this.options.onThrottle?.();
       if (previous.error) throw previous.error;
@@ -350,8 +378,8 @@ export class LatestLookupCoordinator<T> {
           }),
         ]);
         if (result === null)
-          this.remember(topic, { at: (this.options.now ?? Date.now)() });
-        else this.failures.delete(topic);
+          this.remember(key, { at: (this.options.now ?? Date.now)() });
+        else this.failures.delete(key);
         return result;
       } catch (error) {
         controller.abort();
@@ -373,7 +401,7 @@ export class LatestLookupCoordinator<T> {
             (error.code === "queue-full" || error.code === "queue-timeout")
           )
         ) {
-          this.remember(topic, {
+          this.remember(key, {
             at: (this.options.now ?? Date.now)(),
             error: safe,
           });
@@ -386,9 +414,9 @@ export class LatestLookupCoordinator<T> {
     const promise = (
       this.options.runLookup ? this.options.runLookup(lookupId, run) : run()
     ).finally(() => {
-      this.pending.delete(topic);
+      this.pending.delete(key);
     });
-    this.pending.set(topic, { lookupId, promise });
+    this.pending.set(key, { lookupId, promise });
     return promise;
   }
   private remember(

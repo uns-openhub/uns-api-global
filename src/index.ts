@@ -17,7 +17,7 @@ import { requireSafeRequestLogging } from "./query-diagnostics-prerequisites.js"
 import { QueryDiagnostics, QueryWorkloadError } from "./query-diagnostics.js";
 import { queryQuestDbHttp, QuestDbQueryError } from "./questdb-http.js";
 import { HistoryReadError, readHistory } from "./history-source-diagnostics.js";
-import { buildLatestHistorySql, selectArchivedLatest, preserveConcurrentCacheValue, LatestLookupCoordinator, LatestLookupError } from "./latest-value-history.js";
+import { buildLatestHistorySql, counterCutoff, previousCounterReading, selectArchivedLatest, preserveConcurrentCacheValue, LatestLookupCoordinator, LatestLookupError } from "./latest-value-history.js";
 import { HISTORY_SOURCE_COLUMN, HistorySourceError, historyTableRelation, combineHistorySchemas, validateHistoryMappings, assertHistoryTransform, historySourceMetadata, readAvailableHistory, type HistoryTableSource } from "./history-table-source.js";
 import { QuestDbMappingCache, QUESTDB_HISTORY_MAPPINGS_QUERY, type QuestDbMappingEntry } from "./questdb-mapping-cache.js";
 import {
@@ -528,7 +528,7 @@ const swaggerDoc = {
         summary: "Batch last values — current/latest value for topics or stable entities",
         description:
           "Returns the most recent known value per topic or stable entity attribute from the MQTT last-value cache " +
-          "(seeded from all compatible retained QuestDB sources on startup), with bounded latest-row fallback on cache misses. Equal-time conflicting payloads return a per-item 409; dependency failures return 503. " +
+          "with on-demand recovery from QuestDB for up to 20 missing history-enabled topics per request. Full startup preload is opt-in. Equal-time conflicting payloads return a per-item 409; dependency failures return 503. " +
           "Entity selectors resolve their current authorized topic binding before data access. " +
           "Ideal for dashboards, asset snapshot views, and status panels. " +
           "Internally calls POST /api/catchall/batch with mode=last.",
@@ -566,7 +566,7 @@ const swaggerDoc = {
                   transform: {
                     type: "string",
                     enum: ["raw", "delta"],
-                    description: "Optional last-value transform. delta returns the latest adjacent counter delta while preserving counter metadata.",
+                    description: "Optional last-value transform. delta recovers the previous reading for a first live counter sample from allowed history, strictly before its event time. Missing baselines return null.",
                   },
                   counterResetPolicy: {
                     type: "string",
@@ -1377,6 +1377,7 @@ type LastValueEntry = {
     absoluteValue: number;
     previousValue: number | null;
     previousTimestamp: string | null;
+    firstLiveSample?: boolean;
   } | undefined;
 };
 
@@ -1405,12 +1406,17 @@ function timestampMs(value: unknown): number | null {
 function buildCounterCacheState(
   topic: string,
   currentValue: unknown,
-  timestamp: string,
+  timestamp: string | undefined,
 ): LastValueEntry["counter"] | undefined {
   const absoluteValue = toNumber(currentValue);
   if (absoluteValue === null) return undefined;
 
   const previousEntry = lastValueMap.get(topic);
+  // Only a cold first sample can lack an operand because of restart. Never
+  // bridge a known discontinuity, duplicate, or out-of-order live packet.
+  if (!previousEntry && timestamp) {
+    return { absoluteValue, previousValue: null, previousTimestamp: null, firstLiveSample: true };
+  }
   const previousEntryValue = previousEntry && (previousEntry.history?.tables.length ?? 0) <= 1 && !previousEntry.history?.missingTables?.length ? toNumber(previousEntry.values["value"]) : null;
   const currentMs = timestampMs(timestamp);
   const previousMs = timestampMs(previousEntry?.timestamp);
@@ -1476,7 +1482,7 @@ function updateLastValue(topic: string, mqttMessage: string): void {
         timestamp,
         receivedAt: Date.now(),
         dataGroup: data.dataGroup ?? null,
-        counter: buildCounterCacheState(topic, data.value ?? null, timestamp),
+        counter: buildCounterCacheState(topic, data.value ?? null, data.time ?? undefined),
       };
       lastValueMap.set(topic, entry);
       entityLastValueMap.updateTopic(topic, entry);
@@ -1575,10 +1581,8 @@ async function initLastValueCache(): Promise<void> {
     }
   }, evictionInterval));
 
-  // Seed cache from QuestDB — fetch last known value for each topic so the
-  // cache is warm even after a restart (before MQTT delivers new messages).
-  // A passive successor must not run a full history fill before importing the
-  // source operands. Its new owner starts disposable recovery after activation.
+  // A stateful successor defers any optional preload until activation.
+  // The last-value cache is rebuilt locally after ownership changes.
   if (!statefulMigration) startCacheSeed();
 
   logger.info("[last-value-cache] Initialized.");
@@ -1598,7 +1602,7 @@ const backgroundCacheSeed = new BackgroundCacheSeed<{ entry: LastValueEntry; sql
 });
 
 function startCacheSeed(): void {
-  if (historyReader || !lastValueCacheConfig.enabled) return;
+  if (historyReader || !lastValueCacheConfig.enabled || lastValueCacheConfig.seedOnStartup !== true) return;
   void acceptedWork.track(queryDiagnostics.runBackground("cache-seed", async () => {
     const result = await backgroundCacheSeed.start(lvActiveTopics);
     logger.info(`[last-value-cache] Seeded ${result.inserted} entries from QuestDB (${lastValueMap.size} total in cache).`);
@@ -1782,18 +1786,21 @@ function failedBatchLastResult(topic: string, error: unknown): BatchLastResult {
   return { topic, value: null, values: null, uom: null, timestamp: null, dataGroup: null, ageMs: null, source: "miss", sql: null, counter: null, status: error instanceof HistorySourceError || error instanceof LatestLookupError || error instanceof HistoryReadError ? error.status : 503, error: error instanceof HistorySourceError || error instanceof LatestLookupError || error instanceof HistoryReadError ? error.message : "Latest-value recovery failed.", ...((error instanceof HistoryReadError || error instanceof HistorySourceError) && error.diagnostic ? { diagnostic: error.diagnostic } : {}) };
 }
 
-async function tryQuestDbLastRowFallback(topic: string): Promise<{ entry: LastValueEntry; sql: string } | null> {
+async function tryQuestDbLastRowFallback(topic: string, before?: string): Promise<{ entry: LastValueEntry; sql: string } | null> {
   return latestLookupCoordinator.run(topic, async signal => {
     const override = resolveTablePrefix(dataSources, topic);
     const mappings = await resolveHistoryFromController(topic, { controllerGraphqlUrl, tokenProvider: controllerTokenProvider });
     const candidateTables = override ? [override] : validateHistoryMappings(mappings);
     if (!candidateTables.length) return null;
+    if (before && candidateTables.length !== 1) {
+      throw new HistorySourceError("Counter continuity across publishers is unknown. Use absolute latest values.");
+    }
     return readAvailableHistory({
       tables: candidateTables, mappings, allowMissingRetained: !override, signal,
     }, async (tables, missingTables) => {
       const { source, schema } = combineHistorySchemas(tables, await mapHistoryRequests(tables, 1, table => readHistory([table], "schema", () => getTableSchema(questdb, table, signal)), signal), mappings);
       const temporal = resolveTemporalStrategy(schema.columns, 'auto');
-      const sql = buildLatestHistorySql(source, topic, schema, temporal);
+      const sql = buildLatestHistorySql(source, topic, schema, temporal, before);
       const result = await readHistory(tables, "query", () => queryQuestDb(questdb, sql, signal, "latest-fallback"));
       const scanRows = extractScanRowCount(result.raw);
       if (scanRows !== null && scanRows > questdb.maxScanRows) throw new LatestLookupError("Latest-value recovery exceeds maxScanRows.", 413);
@@ -1814,17 +1821,16 @@ async function tryQuestDbLastRowFallback(topic: string): Promise<{ entry: LastVa
         }, sql,
       };
     });
-  });
+  }, before);
 }
 
 async function resolveBatchLastResults(topics: string[], options: BatchLastOptions, signal: AbortSignal, sources?: VirtualSources): Promise<BatchLastResult[]> {
   const now = Date.now();
 
   // First pass: serve everything from the in-memory cache and collect misses.
-  // `sql` is null for cache hits + misses — no query was run for those.
-  // Only rows resolved via the QuestDB fallback (below) get a populated
-  // sql string.  The controller's Show-SQL flow filters these out.
-  type MissIndex = { topic: string; idx: number };
+  // The SQL field describes the current value only. A recovered previous
+  // operand never changes the source of a live MQTT value.
+  type MissIndex = { topic: string; idx: number; live?: LastValueEntry };
   const results: BatchLastResult[] = new Array(topics.length);
   const misses: MissIndex[] = [];
   const virtual = new Map<string, number[]>();
@@ -1839,8 +1845,12 @@ async function resolveBatchLastResults(topics: string[], options: BatchLastOptio
     const entry = lastValueMap.get(topic);
     if (entry) {
       queryDiagnostics.cache("cacheHits");
-      try { results[i] = buildBatchLastResult(topic, entry, "cache", null, now, options); }
-      catch (error) { results[i] = failedBatchLastResult(topic, error); }
+      try {
+        results[i] = buildBatchLastResult(topic, entry, "cache", null, now, options);
+        if (options.transform === "delta" && entry.counter?.firstLiveSample) {
+          misses.push({ topic, idx: i, live: entry });
+        }
+      } catch (error) { results[i] = failedBatchLastResult(topic, error); }
       continue;
     }
     results[i] = {
@@ -1876,11 +1886,30 @@ async function resolveBatchLastResults(topics: string[], options: BatchLastOptio
       for (const index of indices) results[index] = {...result, topic: topics[index]!};
     }, signal);
   }
-  const eligible = batchLastFallbackRotation.select(misses, topics);
+  // MQTT-only misses must not consume the limited recovery budget.
+  const eligible = batchLastFallbackRotation.select(
+    misses.filter(({ topic }) => isHistoryAllowed(dataSources, topic)),
+    topics,
+  );
 
   if (eligible.length > 0) {
-    await mapHistoryRequests(eligible, historyRequestConcurrency, async ({ topic, idx }) => {
+    await mapHistoryRequests(eligible, historyRequestConcurrency, async ({ topic, idx, live }) => {
       try {
+        if (live) {
+          const before = live.counter?.firstLiveSample && counterCutoff(live.timestamp);
+          const prior = before && lastValueMap.get(topic) === live
+            ? await tryQuestDbLastRowFallback(topic, before) : null;
+          const current = lastValueMap.get(topic);
+          if (!current) return;
+          // The previous packet belongs only to the exact live sample that
+          // triggered this read. A newer MQTT packet already has its own pair.
+          if (current === live && before && prior && live.counter?.firstLiveSample) {
+            const previous = previousCounterReading(before, live.uom, prior.entry);
+            if (previous) live.counter = { absoluteValue: live.counter.absoluteValue, ...previous };
+          }
+          results[idx] = buildBatchLastResult(topic, current, "cache", null, Date.now(), options);
+          return;
+        }
         // A live packet or another request may have filled a miss while this
         // bounded batch waited. Avoid unnecessary recovery SQL in that case.
         const fallback = lastValueMap.has(topic) ? null : await tryQuestDbLastRowFallback(topic);
@@ -1894,7 +1923,7 @@ async function resolveBatchLastResults(topics: string[], options: BatchLastOptio
         results[idx] = buildBatchLastResult(topic, selected.entry, selected.inserted ? "questdb" : "cache", selected.inserted ? fallback!.sql : null, Date.now(), options);
       } catch (error) {
         const concurrent = lastValueMap.get(topic);
-        try { results[idx] = concurrent ? buildBatchLastResult(topic, concurrent, "cache", null, Date.now(), options) : failedBatchLastResult(topic, error); }
+        try { results[idx] = concurrent && concurrent !== live ? buildBatchLastResult(topic, concurrent, "cache", null, Date.now(), options) : failedBatchLastResult(topic, error); }
         catch (conflict) { results[idx] = failedBatchLastResult(topic, conflict); }
       }
     }, signal);

@@ -136,8 +136,29 @@ lockfile. No local SDK overlay is required. An upgrade from SDK versions before
 stop-before-start transition, then use matching compatible peers for hot moves.
 Never bypass a mixed-format refusal by changing the application contract label.
 
-Since 4.1.25, initial last-value cache recovery is disposable background work. A stateful
-successor starts it after taking ownership. Releasing the source stops new seed lookups, waits for the already
+With `lastValueCache.enabled: true`, MQTT keeps current values in memory.
+By default there is no startup scan. On a cold cache, `POST /api/catchall/batch/last`
+recovers up to 20 missing history-enabled topics per request. Repeating the
+same request rotates through remaining misses. A miss is not a zero or an
+end-of-lifecycle event. Live values arriving during lookup take precedence.
+
+For a numeric counter, request `{"topics":["enterprise/site/area/line/meter/main/import"],"transform":"delta"}`
+on `POST /api/catchall/batch/last`. If MQTT delivered the first sample after a
+restart, the API can recover the preceding reading on demand. It selects the
+latest reading strictly before the live event time, even if the current sample
+is already archived. The live value remains the source of truth. Repeated
+requests reuse the recovered pair and apply the requested reset policy.
+
+Only explicit delta requests use this recovery. They share the 20-topic budget
+with other misses. No previous reading, a missing event time, different units
+or disabled history leave the delta null. Ambiguous history sources return a
+per-topic conflict. If another live sample arrives during recovery it takes
+precedence. For example, 1,002 kWh in history followed by 1,010 kWh over MQTT
+returns 8 kWh. This does not reconstruct individual steps during an outage.
+
+Set `lastValueCache.seedOnStartup: true` only if you need a background
+preload of every eligible topic. A stateful successor starts this optional
+work after taking ownership. Releasing the source stops new seed lookups, waits for the already
 admitted bounded reads, and rejects late seed writes. Existing cache values and
 the shared SDK's accepted-work, ownership and uncertain-write checks remain in
 force. This does not move persistent queues or guarantee an outage-free route.
@@ -209,7 +230,7 @@ or expired waiting queue returns a retryable per-path `503` rather than a generi
 tuple/column response formats remain in effect. Disconnecting a range batch cancels its
 active read and prevents unstarted paths from querying the database.
 
-Latest-value fallback uses that same bounded per-request concurrency; startup
+Latest-value fallback uses that same bounded per-request concurrency. Optional startup
 cache warming admits one lookup at a time. Waiting interactive history is served
 ahead of cache recovery, with one waiting latest-value recovery admitted after
 two interactive turns to avoid starvation. Background warming uses the remaining
@@ -283,6 +304,8 @@ waits for source exit0 and verifies a live cached value on both successors:
 
 ```bash
 pnpm run test:cache-seed-handover:local
+# With the same build, check default startup, MQTT and bounded recovery
+node scripts/test-cache-seed-handover-local.mjs --on-demand
 ```
 
 Controller and QuestDB HTTP replies are synthetic. This does not replace a

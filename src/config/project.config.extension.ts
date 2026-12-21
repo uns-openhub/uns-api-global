@@ -207,6 +207,12 @@ export const projectExtrasSchema = z.object({
         .describe(
           "Enable MQTT subscription and in-memory last-value cache for batch queries",
         ),
+      seedOnStartup: z
+        .boolean()
+        .optional()
+        .describe(
+          "Preload last values for all eligible topics from QuestDB on startup or activation (default off). MQTT and on-demand lookup work independently.",
+        ),
       topicRefreshIntervalMs: z
         .number()
         .int()
