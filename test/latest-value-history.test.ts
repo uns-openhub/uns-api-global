@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import { QueryWorkloadError } from "../src/query-diagnostics.js";
 import {
   buildLatestHistorySql,
+  counterCutoff,
+  previousCounterReading,
   selectArchivedLatest,
   preserveConcurrentCacheValue,
   LatestLookupCoordinator,
@@ -433,4 +435,52 @@ test("mapped table columns named value/numberValue/uom stay values; archiver met
   });
   assert.equal(hit?.packetShape, "table");
   assert.equal(hit?.uom, null);
+});
+
+test("predecessor lookup excludes the current sample and preserves UTC precision", () => {
+  const cutoff = counterCutoff("2026-03-01T01:15:00.123456+01:00");
+  assert.equal(cutoff, "2026-03-01T00:15:00.123456Z");
+  assert.equal(counterCutoff("not-a-time"), null);
+  assert.equal(counterCutoff("2026-03-01T00:15:00"), null);
+  for (const column of ["time", "timestamp"]) {
+    const table = schema(column);
+    const sql = buildLatestHistorySql("meter_data", topic, table, resolveTemporalStrategy(table, "auto"), cutoff);
+    assert.ok(sql.includes('"' + column + '" < ' + "'" + cutoff + "'"));
+    assert.match(sql, /"objectId" = 'main'/);
+    assert.match(sql, /DESC LIMIT 65$/);
+  }
+});
+
+test("only an earlier numeric data reading in the same unit can be the baseline", () => {
+  const before = "2026-03-01T00:15:00.123456Z";
+  const prior = {
+    timestamp: "2026-03-01T00:15:00.123455Z",
+    packetShape: "data" as const, uom: "kWh", counter: { absoluteValue: 0 },
+  };
+  assert.deepEqual(previousCounterReading(before, "kWh", prior),
+    { previousValue: 0, previousTimestamp: prior.timestamp });
+  assert.equal(previousCounterReading(before, "Wh", prior), null);
+  for (const timestamp of [before, "2026-03-01T00:15:00.123457Z"]) {
+    assert.equal(previousCounterReading(before, "kWh", { ...prior, timestamp }), null);
+  }
+  assert.equal(previousCounterReading(before, "kWh", { ...prior, packetShape: "table" }), null);
+  assert.equal(previousCounterReading(before, "kWh", { ...prior, counter: undefined }), null);
+});
+
+test("only identical counter boundaries coalesce, independently of latest and misses", async () => {
+  const coordinator = new LatestLookupCoordinator<number>({ canLoad: path => path === topic });
+  let calls = 0;
+  const load = async () => ++calls;
+  const before = "2026-03-01T00:15:00Z";
+  const later = "2026-03-01T00:30:00Z";
+  assert.deepEqual(await Promise.all([
+    coordinator.run(topic, load, before),
+    coordinator.run(topic, load, before),
+    coordinator.run(topic, load),
+    coordinator.run(topic, load, later),
+    coordinator.run("mqtt-only", load, before),
+  ]), [1, 1, 2, 3, null]);
+  assert.equal(await coordinator.run(topic, async () => null, before), null);
+  assert.equal(await coordinator.run(topic, load, before), null);
+  assert.equal(await coordinator.run(topic, load), 4);
 });
