@@ -41,6 +41,7 @@ export function buildLatestHistorySql(
   temporal: TemporalStrategy,
   before?: string,
 ): string {
+  const columns = buildDataColumnList(schema);
   const inner = buildSourceSql(
     source,
     parseUnsPath(topic),
@@ -48,14 +49,23 @@ export function buildLatestHistorySql(
     false,
     schema,
     temporal,
-    buildDataColumnList(schema),
+    columns,
   );
   const tieOrder = schema.columns.has(HISTORY_SOURCE_COLUMN)
     ? `, ${quoteIdentifier(HISTORY_SOURCE_COLUMN)} ASC`
     : "";
   const order = `${quoteIdentifier(temporal.fromColumn)} DESC${temporal.toColumn !== temporal.fromColumn ? `, ${quoteIdentifier(temporal.toColumn)} DESC` : ""}`;
   const timePresent = `${quoteIdentifier(temporal.fromColumn)} IS NOT NULL${temporal.toColumn !== temporal.fromColumn ? ` AND ${quoteIdentifier(temporal.toColumn)} IS NOT NULL` : ""}`;
-  return `SELECT * FROM (${inner}) WHERE ${timePresent} ORDER BY ${order}${tieOrder} LIMIT ${LATEST_TIE_ROWS + 1}`;
+  // Bound the window first, then send only the newest time group. Including
+  // the source in the rank would hide conflicting publishers at the same time.
+  const candidates = `SELECT * FROM (${inner}) WHERE ${timePresent} ORDER BY ${order}${tieOrder} LIMIT ${LATEST_TIE_ROWS + 1}`;
+  const names = new Set(columns.map(column => column.toLowerCase()));
+  let alias = "__latestRank";
+  while (names.has(alias.toLowerCase())) alias += "_";
+  const rank = quoteIdentifier(alias);
+  return `SELECT ${columns.map(quoteIdentifier).join(", ")} FROM (
+    SELECT *, rank() OVER (ORDER BY ${order}) AS ${rank} FROM (${candidates})
+  ) WHERE ${rank} = 1`;
 }
 
 /** Date alone would collapse distinct QuestDB microseconds into one tie. */

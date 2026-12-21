@@ -76,6 +76,8 @@ test("latest union uses canonical time, both sources, path scope and one bounded
     temporal,
   );
   assert.match(sql, /UNION ALL/);
+  assert.match(sql, /rank\(\) OVER \(ORDER BY "time" DESC\) AS "__latestRank"/);
+  assert.match(sql, /WHERE "__latestRank" = 1$/);
   assert.match(sql, /"time" DESC, "__historySourceTable" ASC LIMIT 65/);
   assert.match(sql, /"objectId" = 'main'/);
   assert.match(sql, /"attribute" = 'temperature'/);
@@ -107,6 +109,10 @@ test("legacy timestamp and interval mode retain their ordering contract", () => 
   assert.match(
     buildLatestHistorySql("old_data", topic, interval, strategy),
     /"intervalStart" DESC, "intervalEnd" DESC/,
+  );
+  assert.match(
+    buildLatestHistorySql("old_data", topic, interval, strategy),
+    /rank\(\) OVER \(ORDER BY "intervalStart" DESC, "intervalEnd" DESC\)/,
   );
   const hit = selectArchivedLatest(
     ["intervalStart", "intervalEnd", "numberValue"],
@@ -447,7 +453,7 @@ test("predecessor lookup excludes the current sample and preserves UTC precision
     const sql = buildLatestHistorySql("meter_data", topic, table, resolveTemporalStrategy(table, "auto"), cutoff);
     assert.ok(sql.includes('"' + column + '" < ' + "'" + cutoff + "'"));
     assert.match(sql, /"objectId" = 'main'/);
-    assert.match(sql, /DESC LIMIT 65$/);
+    assert.match(sql, /DESC LIMIT 65\)/);
   }
 });
 
@@ -483,4 +489,51 @@ test("only identical counter boundaries coalesce, independently of latest and mi
   assert.equal(await coordinator.run(topic, async () => null, before), null);
   assert.equal(await coordinator.run(topic, load, before), null);
   assert.equal(await coordinator.run(topic, load), 4);
+});
+
+test("QuestDB returns only the latest wide lifecycle payload and retains exact ties", {
+  skip: !process.env["HISTORY_TEST_QUESTDB"],
+}, async () => {
+  const url = new URL("/exec", process.env["HISTORY_TEST_QUESTDB"]!);
+  assert.ok(["127.0.0.1", "localhost", "[::1]"].includes(url.hostname));
+  async function query(sql: string) {
+    url.searchParams.set("query", sql);
+    const response = await fetch(url, { signal: AbortSignal.timeout(5000) });
+    const body = await response.json() as {
+      columns: { name: string }[];
+      dataset: unknown[][];
+      error?: string;
+    };
+    assert.equal(response.status, 200, body.error);
+    return body;
+  }
+  const table = "latest_lifecycle_" + process.pid + "_" + Date.now();
+  const path = "enterprise/site/area/line/furnace/material/main/location";
+  const fields = ["fullTopic", "event", "payload", "__latestRank", "time"];
+  const layout: TableSchema = {
+    columns: new Set(fields), orderedColumns: fields, columnTypes: new Map(),
+  };
+  const sql = buildLatestHistorySql(table, path, layout, temporal);
+  await query(`CREATE TABLE "${table}" AS (
+    SELECT '${path}' fullTopic, CASE WHEN x = 71 THEN 'COMPLETED' ELSE 'RUNNING' END event,
+      lpad(cast(x AS STRING), 177550, 'x') payload, x AS "__latestRank",
+      timestamp_sequence('2026-01-01T00:00:00Z', 1) AS "time" FROM long_sequence(71)
+  ) TIMESTAMP("time") PARTITION BY DAY BYPASS WAL`);
+  try {
+    const first = await query(sql);
+    const names = first.columns.map(c => c.name);
+    assert.equal(first.dataset.length, 1);
+    assert.ok(Buffer.byteLength(JSON.stringify(first)) < 1048576);
+    const latest = selectArchivedLatest(names, first.dataset, temporal, "table");
+    assert.equal(latest?.values.event, "COMPLETED");
+    assert.equal(latest?.values.payload, "x".repeat(177548) + "71");
+    assert.equal(latest?.values.__latestRank, 71);
+    assert.equal(names.length, fields.length);
+    await query(`INSERT INTO "${table}" VALUES ('${path}', 'RUNNING', 'other', 72, '2026-01-01T00:00:00.000070Z')`);
+    const conflicting = await query(sql);
+    assert.equal(conflicting.dataset.length, 2);
+    assert.throws(() => selectArchivedLatest(names, conflicting.dataset, temporal, "table"), HistorySourceError);
+  } finally {
+    await query(`DROP TABLE "${table}"`);
+  }
 });
