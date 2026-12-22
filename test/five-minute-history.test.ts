@@ -21,9 +21,24 @@ test("rolls up complete buckets while preserving the inclusive end at raw precis
   assert.ok(sameFiveMinuteDefinition(plan.definition.toUpperCase(),plan.definition));
   assert.ok(!sameFiveMinuteDefinition(plan.definition.replace("min(","max("),plan.definition));
 });
-test("unaligned windows, non-multiple buckets and interval clocks use base history", () => {
-  for (const change of [{ from:"2026-11-01T00:01:00Z" },{ to:"2026-12-01T00:01:00Z" },
-    {bucketMs:420000},{clock:"intervalStart"}]) assert.equal(fiveMinutePlan({...input,...change}),null);
+test("rolling windows read both partial edges exactly once and use the view between them", () => {
+  const from = "2026-11-01T00:01:00.001Z", to = "2026-12-01T00:01:00.001Z";
+  const plan = fiveMinutePlan({...input, from, to, aggregate: "avg"})!;
+  const [head, middle, tail] = plan.viewRows.split(" union all ");
+  assert.ok(head?.includes(`>= '${from}' and "time" < '2026-11-01T00:05:00.000Z'`));
+  assert.ok(middle?.includes(`from "readings_5m"`));
+  assert.ok(middle?.includes(`>= '2026-11-01T00:05:00.000Z' and "time" < '2026-12-01T00:00:00.000Z'`));
+  assert.ok(tail?.includes(`>= '2026-12-01T00:00:00.000Z' and "time" <= '${to}'`));
+  assert.equal(plan.viewRows.split("fullTopic='example'").length, 4);
+  assert.match(plan.projection, /sum\(value_sum\).*sum\(value_count\)/);
+  assert.equal(combinedFiveMinuteSql([plan], new Set()).includes("readings_5m"), false);
+  assert.equal(fiveMinutePlan({...input, to})!.viewRows.split(" union all ").length, 2);
+});
+
+test("no complete interior, invalid dates, non-multiple buckets and interval clocks use base history", () => {
+  for (const change of [{ from:"2026-11-01T00:00:00.001Z", to:"2026-11-01T00:09:59.999Z" },
+    { from:"bad" }, { to:"bad" }, {bucketMs:420000},{clock:"intervalStart"}])
+    assert.equal(fiveMinutePlan({...input,...change}),null);
 });
 
 test("mixed sources keep both event-time ranges and stable source ordering for Last", () => {

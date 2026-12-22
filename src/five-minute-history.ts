@@ -10,15 +10,17 @@ type PlanInput = {
   pathPredicates: string[]; envelope: boolean; outputColumn: string | null;
 };
 
-/** Complete interior buckets come from a verified materialization. The inclusive
- * upper edge is read from the base to preserve sub-millisecond range semantics. */
+/** Complete interior buckets come from a verified materialization. Partial first and last
+ * intervals use raw rows. Keep the inclusive upper bound at its original precision. */
 export function fiveMinutePlan(input: PlanInput) {
   const { table, columns, clock, unit, bucketMs, aggregate, from, to } = input;
   if (!from || !to || !/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(table) ||
       !["time","timestamp"].includes(clock) || !Number.isSafeInteger(bucketMs) || bucketMs % STEP !== 0 ||
       !input.pathPredicates.length) return null;
-  const start = Date.parse(from), end = Date.parse(to), edge = end - end % STEP;
-  if (start % STEP || edge <= start || (end % STEP !== 0 && (end + 1) % STEP !== 0)) return null;
+  const start = Date.parse(from), end = Date.parse(to);
+  const first = Math.ceil(start / STEP) * STEP;
+  const edge = Math.floor(end / STEP) * STEP;
+  if (!Number.isFinite(first) || !Number.isFinite(edge) || edge <= first) return null;
 
   const name = table + "_5m";
   const dimensions = ["topic","asset","objectType","objectId","attribute","fullTopic"].filter(c => columns.has(c));
@@ -47,14 +49,16 @@ export function fiveMinutePlan(input: PlanInput) {
     join wal_tables() bw on m.base_table_name=bw.name
     where m.view_name=${literal} and m.base_table_name=${escapeLiteral(table)}`;
   const where = input.pathPredicates.join(" AND ");
+  const lower = escapeLiteral(new Date(first).toISOString());
   const boundary = escapeLiteral(new Date(edge).toISOString());
   const ts = quoteIdentifier(clock);
   const interior = `select ${ts} as t,lo,hi,v,observed${weighted ? ",value_sum,value_count" : ""}${unit ? ",unit" : ""} from ${quoteIdentifier(name)}
-    where ${where} and ${ts} >= ${escapeLiteral(from)} and ${ts} < ${boundary}`;
+    where ${where} and ${ts} >= ${lower} and ${ts} < ${boundary}`;
   // Each non-null base measurement contributes once, including rows at the upper edge.
   const weights = weighted ? ",cast(numberValue as double) as value_sum,case when numberValue is null then 0L else 1L end as value_count" : "";
   const rawRows = `select ${ts} as t,numberValue as lo,numberValue as hi,numberValue as v,${ts} as observed${weights}${unit ? ", " + quoteIdentifier(unit) + " as unit" : ""}
     from ${quoteIdentifier(table)} where ${where}`;
+  const head = first > start ? `${rawRows} and ${ts} >= ${escapeLiteral(from)} and ${ts} < ${lower} union all ` : "";
   const tail = `${rawRows} and ${ts} >= ${boundary} and ${ts} <= ${escapeLiteral(to)}`;
   const baseRows = `${rawRows} and ${ts} >= ${escapeLiteral(from)} and ${ts} <= ${escapeLiteral(to)}`;
   const value = {last:"last(v)", min:"min(lo)", max:"max(hi)", avg:"sum(value_sum)/nullif(sum(value_count),0)"}[aggregate];
@@ -66,7 +70,7 @@ export function fiveMinutePlan(input: PlanInput) {
   }
   if (input.envelope) projections.push("min(lo) as bucketMin","max(hi) as bucketMax");
   const bucket = `timestamp_floor('${bucketMs}T',t)`;
-  return { name, table, catalog, definition, legacyDefinition, weighted, baseRows, viewRows: `${interior} union all ${tail}`,
+  return { name, table, catalog, definition, legacyDefinition, weighted, baseRows, viewRows: `${head}${interior} union all ${tail}`,
     projection: `${bucket} as timestamp,${projections.join(",")}`, bucket };
 }
 
