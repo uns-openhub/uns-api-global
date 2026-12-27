@@ -111,7 +111,10 @@ export async function readProductTrace(scope: Scope, options: ReadOptions) {
       // candidate. Across retained tables reconcile the full bounded scope.
       const ids = scope.productIds.map(literal).join(",");
       const hit = `case when coil_id in (${ids}) or input_coil_id in (${ids}) then 1 else 0 end`;
-      const group = `select *,max(${hit}) over (partition by aggregate_id,batch_id,case when batch_id is null then business_event_id else '' end) as related from (${base})`;
+      // QuestDB can fail when partitioning on a nullable string. A visit
+      // without a batch has only its own event revisions as siblings.
+      // This is a candidate filter. projectTrace checks actual batch IDs.
+      const group = `select *,max(${hit}) over (partition by aggregate_id,coalesce(batch_id,business_event_id)) as related from (${base})`;
       const candidates = `select ${fields.join(",")} from (select *,max(related) over (partition by business_event_id) as needed from (${group})) where needed=1`;
       const filtered =
         tables.length === 1 && encodeURIComponent(candidates).length < 7000;

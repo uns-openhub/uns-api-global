@@ -130,8 +130,8 @@ test("reject wildcards, table overrides, invalid windows and unsafe mappings", a
     /Invalid history mapping/,
   );
 });
-test("limits fail closed rather than returning a partial graph", async () => {
-  const options = {
+function archiveOptions() {
+  return {
     maxLimit: 30,
     maxScanRows: 40,
     maxResponseBytes: 4096,
@@ -148,6 +148,20 @@ test("limits fail closed rather than returning a partial graph", async () => {
       return { data: split, raw: { count: 16 } };
     },
   };
+}
+test("nullable batch keys use the event ID and keep repeat visits separate", async () => {
+  const result = await readProductTrace(scope, {
+    ...archiveOptions(),
+    query: async (sql) => {
+      assert.match(sql, /partition by aggregate_id,coalesce\(batch_id,business_event_id\)/i);
+      return { data: [visit(2, "mill"), visit(1, "mill")], raw: { count: 2 } };
+    },
+  });
+  assert.deepEqual(result.products[0].timeline.map(s => s.sequence), [1, 2]);
+  assert.deepEqual(result.products[0].downstream, []);
+});
+test("limits fail closed rather than returning a partial graph", async () => {
+  const options = archiveOptions();
   for (const limits of [
     { maxScanRows: 15 },
     { maxLimit: 15 },
