@@ -1,3 +1,4 @@
+import { parseTrace, readProductTrace } from "./product-trace.js";
 import { VirtualReader } from "./virtual-reader.js";
 import { readBoundedBase, checkFiveMinuteViews, combinedFiveMinuteSql, type FiveMinutePlan, type FiveMinuteViewState, fiveMinutePlan,
   HISTORIAN_RESPONSE_BUDGET_MS, readWithinHistorianBudget } from "./five-minute-history.js";
@@ -320,6 +321,7 @@ async function publishApiGlobalServiceMetadata() {
         path: `${apiBasePath}/batch/last`,
         kind: "api-route",
       },
+      { path: `${apiBasePath}/batch/trace`, kind: "api-route" },
       {
         path: `${apiBasePath}/batch/range`,
         kind: "api-route",
@@ -664,6 +666,31 @@ const swaggerDoc = {
         },
       },
     },
+    [`${apiBasePath}/batch/trace`]: {
+      post: {
+        summary: "Product timeline and direct upstream and downstream links",
+        description: "Latest revisions within the selected production event topics and half-open time window. Only confirmed complete transformations produce links. Check issues for incomplete or unverified operations.",
+        tags: [catchAll.swaggerTag ?? "CatchAll"],
+        requestBody: { required: true, content: { "application/json": { schema: {
+          type: "object", additionalProperties: false, required: ["source","topics","productIds","from","to"],
+          properties: {
+            source: { type: "string" },
+            topics: { type: "array", minItems: 1, maxItems: 32, items: { type: "string" } },
+            productIds: { type: "array", minItems: 1, maxItems: 128, items: { type: "string" } },
+            from: { type: "string", format: "date-time" }, to: { type: "string", format: "date-time" },
+          },
+        } } } },
+        responses: {
+          "200": { description: "Products with timeline, upstream, downstream and issues." },
+          "400": { description: "Invalid request or time window." },
+          "401": { description: "Authentication required." },
+          "403": { description: "History access required for every topic." },
+          "409": { description: "Missing mapping or conflicting production history." },
+          "413": { description: "History limits exceeded. Narrow the request." },
+          "503": { description: "History unavailable." },
+        },
+      },
+    },
     [`${apiBasePath}/batch/range`]: {
       post: {
         summary: "Batch history — historical time-series data for multiple topics from QuestDB",
@@ -983,6 +1010,28 @@ async function handleApiRequest(event: UnsEvents["apiGetEvent"], requestId: stri
       // defaults to latest and can also select a mode in its request body.
       if (historyReader && batchPath(req) !== `${apiBasePath}/batch/range`) {
         res.status(404).end();
+        return;
+      }
+      if (batchPath(req) === `${apiBasePath}/batch/trace`) {
+        const rules = await resolveCatchAllAccessRules(req, catchAllAuth);
+        const scope = parseTrace(req.body);
+        for (const topic of scope.topics) {
+          validateCatchAllTopicAccess(topic, rules);
+          if (!isHistoryAllowed(dataSources, topic)) throw new HttpError(403, "History disabled for this topic.");
+        }
+        const { from, to } = normalizeRange(scope.from, scope.to, questdb);
+        const { signal } = historyCancellation = cancelRawExportOnDisconnect(res);
+        const result = await readProductTrace({ ...scope, from: from!, to: to! }, {
+          maxLimit: questdb.maxLimit, maxScanRows: questdb.maxScanRows, maxResponseBytes: questdb.maxResponseBytes,
+          resolve: async topic => {
+            const table = resolveTablePrefix(dataSources, topic);
+            if (table) return [table];
+            return validateHistoryMappings(await resolveHistoryFromController(topic, { controllerGraphqlUrl, tokenProvider: controllerTokenProvider }));
+          },
+          columns: async table => (await getTableSchema(questdb, table, signal)).columns,
+          query: sql => queryQuestDb(questdb, sql, signal),
+        });
+        res.status(200).json(result);
         return;
       }
       await handleBatchRequest(req, res, requestId);
@@ -1625,6 +1674,7 @@ function isBatchRequest(req: UnsEvents["apiGetEvent"]["req"]): boolean {
   return (
     normalizedUrl === `${apiBasePath}/batch` ||
     normalizedUrl === `${apiBasePath}/batch/last` ||
+    normalizedUrl === `${apiBasePath}/batch/trace` ||
     normalizedUrl === `${apiBasePath}/batch/range`
   );
 }
@@ -1632,6 +1682,7 @@ function isBatchRequest(req: UnsEvents["apiGetEvent"]["req"]): boolean {
 function resolveBatchMode(req: any, body: any): string {
   // URL-based mode takes priority: /batch/last → "last", /batch/range → "range"
   const normalizedUrl = batchPath(req);
+  if (normalizedUrl.endsWith("/trace")) return "range";
   if (normalizedUrl.endsWith("/last")) return "last";
   if (normalizedUrl.endsWith("/range")) return "range";
   // Fall back to body mode field

@@ -508,3 +508,49 @@ every counter sample to the client. The following request returns up to four
   reading-by-reading calculation.
 - Omit both fields for legacy behavior. Strict mode cannot be combined with
   `counterResetPolicy`. It applies to sampled history only, not latest values.
+
+## Product traceability
+
+Use `POST /api/catchall/batch/trace` on the main API with a bearer token.
+Use the existing Lifecycle intervals to find when an object occupied a location.
+Use this endpoint to follow confirmed production steps and material transformations.
+
+```json
+{
+  "source": "plant-mes",
+  "topics": [
+    "enterprise/site/area/line/production/main/completed",
+    "enterprise/site/area/cutter/production/main/completed"
+  ],
+  "productIds": ["0001"],
+  "from": "2026-11-01T00:00:00Z",
+  "to": "2026-11-08T00:00:00Z"
+}
+```
+
+Supply 1–32 exact event topics and 1–128 string identifiers from one source.
+Every topic requires history access under both the caller's rules and the
+service configuration. The server resolves tables through its history mappings.
+A forbidden topic rejects the entire request before any archive reads.
+
+The response contains one entry in `products` for each distinct requested ID.
+`timeline` preserves repeated visits in step order. `upstream` and `downstream`
+list direct links with product ID, batch ID and asset reference. Request the
+returned IDs to continue across more operations. The API reads QuestDB only
+and selects the highest revision per business event in the requested topics
+and interval, including the start and excluding the end.
+
+The adapter expects v1 `production.step.confirmed` rows with `coil_id`,
+`step_no`, `aggregate_id`, `batch_id`, `input_coil_id` and `lineage_status`.
+A confirmed single input can yield several products. The adapter checks distinct
+membership against `expected_input_count` and `expected_output_count` before
+reporting links. Missing members produce an `incomplete` entry in `issues`
+with missing counts. Ambiguous inputs, conflicting counts and legacy links
+without counts require `review`. Visits remain visible in either case.
+A plan or matching timestamp alone cannot establish a material link.
+
+An empty result means no evidence in this scope. Include every relevant line
+and the entire operation when checking a split. An entirely absent operation
+cannot be detected from its events. Configured raw history window, row, scan and
+response limits apply to the request. Narrow the scope on HTTP 413. No partial
+graph is returned when an archive query fails.
