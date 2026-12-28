@@ -160,10 +160,11 @@ export class VirtualReader {
     productId: string,
     bearer: string,
     signal: AbortSignal,
+    productType = "product",
   ) {
     const data = await this.post(
       "products",
-      { issuer },
+      productType === "product" ? { issuer } : { issuer, productType },
       bearer,
       signal,
       4000,
@@ -183,7 +184,7 @@ export class VirtualReader {
       if (
         d.operation.shape !== "Table" ||
         d.operation.product?.issuer !== issuer ||
-        d.operation.product.productType !== "product" ||
+        d.operation.product.productType !== productType ||
         seen.has(d.topic)
       )
         throw invalid();
@@ -197,7 +198,7 @@ export class VirtualReader {
       if (op.shape !== "Table") throw invalid();
       const request = virtualProductRequest(d, {
         issuer,
-        productType: "product",
+        productType,
         productId,
       });
       const base = { topic: d.topic, label: op.description };
@@ -232,7 +233,7 @@ export class VirtualReader {
         sections.push({ ...base, status: "unavailable" });
       }
     }
-    const result = { source: issuer, productId, sections };
+    const result = { source: issuer, productType, productId, sections };
     if (Buffer.byteLength(JSON.stringify(result)) > this.maxBytes)
       throw new HttpError(413, "Product details exceed response limit.");
     return result;

@@ -677,6 +677,7 @@ const swaggerDoc = {
             details: { type: "boolean", enum: [true], description: "For one confirmed product, return current authorized virtual sections instead of the timeline." },
             source: { type: "string" },
             topics: { type: "array", minItems: 1, maxItems: 32, items: { type: "string" } },
+            productType: { type: "string", description: "Scope the product IDs to a type. Omit for discovery, then follow each link with its own type." },
             productIds: { type: "array", minItems: 1, maxItems: 128, items: { type: "string" } },
             from: { type: "string", format: "date-time" }, to: { type: "string", format: "date-time" },
           },
@@ -1034,11 +1035,12 @@ async function handleApiRequest(event: UnsEvents["apiGetEvent"], requestId: stri
         });
         if (scope.details) {
           res.setHeader("Cache-Control", "no-store");
+          if (result.products.length !== 1) throw new HttpError(409, "Choose a product type.");
           const product = result.products[0];
           if (!product?.timeline.length) throw new HttpError(404, "No confirmed visit in this scope.");
           if (!virtualReader) throw new HttpError(503, "Virtual product reads unavailable.");
           const bearer = extractBearerToken(req.headers["authorization"]) ?? "";
-          res.status(200).json(await virtualReader.productDetails(result.source, product.productId, bearer, signal));
+          res.status(200).json(await virtualReader.productDetails(result.source, product.productId, bearer, signal, product.productType));
           return;
         }
         res.status(200).json(result);

@@ -1,4 +1,9 @@
-import { buildProductTrace } from "@uns-kit/core";
+import { legacyTrace, legacyParticipation } from "./legacy-trace.js";
+import {
+  traceEventKind,
+  traceParticipation,
+  buildProductTrace,
+} from "@uns-kit/core";
 import { z } from "zod";
 import { HttpError, extractScanRowCount } from "./catchall-helpers.js";
 
@@ -9,6 +14,7 @@ const id = z
   .refine((v) => v.trim() === v && !/[\x00-\x1f]/.test(v));
 const request = z.strictObject({
   source: id,
+  productType: traceParticipation.shape.productType.optional(),
   details: z.literal(true).optional(),
   topics: z
     .array(
@@ -41,19 +47,19 @@ export function parseTrace(body: unknown) {
     productIds: [...new Set(result.data.productIds)],
   };
 }
-const fields = [
-  "business_event_id",
-  "event_revision",
-  "time",
-  "coil_id",
-  "step_no",
-  "aggregate_id",
-  "batch_id",
-  "input_coil_id",
-  "lineage_status",
-  "expected_input_count",
-  "expected_output_count",
-];
+const participation = {
+  kind: traceEventKind,
+  fields: [
+    "product_id",
+    "step_no",
+    "asset_ref",
+    "operation_id",
+    "product_type",
+    "participation",
+  ],
+  hit: (ids: string) => `product_id in (${ids})`,
+  partition: "operation_id",
+};
 const tuple = z.tuple([
   id,
   z.int().positive(),
@@ -68,6 +74,7 @@ const tuple = z.tuple([
   z.int().positive().nullable(),
 ]);
 type Row = z.infer<typeof tuple>;
+type ArchivedRow = { item: unknown; generic: boolean };
 type Scope = ReturnType<typeof parseTrace>;
 type ReadOptions = {
   maxLimit: number;
@@ -80,20 +87,103 @@ type ReadOptions = {
   ) => Promise<{ data: unknown[]; raw: Record<string, unknown> }>;
 };
 const literal = (s: string) => "'" + s.replaceAll("'", "''") + "'";
+// A legacy event has a stable event ID. A typed operation has a stable
+// operation ID across all its slots, including visits and corrections.
+// Reconcile across window boundaries without fetching other product data.
+const revisionKey = z.tuple([id, z.int().positive()]);
+const slotKey = z.tuple([
+  id,
+  z.int().positive(),
+  id,
+  traceParticipation.shape.role,
+]);
+type RevisionEvidence = Map<string, Map<number, string | null>>;
+type Relation = { table: string; filter: string; generic: boolean };
+
+function* revisionQueries(
+  { table, filter, generic }: Relation,
+  ids: Set<string>,
+  scope: Scope,
+) {
+  if (!ids.size) return;
+  // QuestDB evaluates these predicates in order on unindexed history.
+  // Reject unrelated keys before inspecting the topic, source and kind.
+  const key = generic ? "operation_id" : "business_event_id";
+  const extra = generic ? ",operation_id,participation" : "";
+  const prefix = `SELECT business_event_id,event_revision${extra} FROM "${table}" WHERE ${key} IN (`;
+  const suffix = `) AND ${filter} AND ("time"<${literal(scope.from)} OR "time">=${literal(scope.to)})`;
+  // Measure form encoding like the HTTP transport, including escaped quotes
+  // and commas. Leave room for boundedRead's LIMIT and the HTTP parameters.
+  const length = (sql: string) =>
+    new URLSearchParams({ query: sql }).toString().length - "query=".length;
+  const budget = 7000 - length(prefix + suffix);
+  let chunk: string[] = [];
+  let remaining = budget;
+  for (const key of ids) {
+    const value = literal(key);
+    const size = length(value);
+    if (size > budget)
+      throw new HttpError(413, "Trace revision key exceeds query limit.");
+    if (chunk.length && size + 3 > remaining) {
+      yield prefix + chunk.join(",") + suffix;
+      remaining = budget;
+      chunk = [];
+    }
+    remaining -= size + (chunk.length ? 3 : 0);
+    chunk.push(value);
+  }
+  if (chunk.length) yield prefix + chunk.join(",") + suffix;
+}
+
 export async function readProductTrace(scope: Scope, options: ReadOptions) {
-  const rows: unknown[] = [];
+  const rows: ArchivedRow[] = [];
+  const outside: RevisionEvidence = new Map();
   let scanned = 0;
+  let received = 0;
+  async function boundedRead(sql: string) {
+    const { data, raw } = await options.query(
+      `${sql} LIMIT ${options.maxLimit - received + 1}`,
+    );
+    scanned += Math.max(extractScanRowCount(raw) ?? 0, data.length);
+    received += data.length;
+    if (scanned > options.maxScanRows || received > options.maxLimit)
+      throw new HttpError(
+        413,
+        "Trace exceeds history limits. Narrow the time range.",
+      );
+    return data;
+  }
   for (const topic of scope.topics) {
     const tables = await options.resolve(topic);
     if (!tables.length)
       throw new HttpError(409, "Missing production history mapping.");
-    for (const name of tables) {
+    const relations: Relation[] = [];
+    const eventKeys = new Set<string>();
+    const operationKeys = new Set<string>();
+    for (const name of new Set(tables)) {
       if (!/^[a-zA-Z0-9_-]+$/.test(name))
         throw new HttpError(409, "Invalid history mapping.");
       const cols = await options.columns(name);
+      const formats = [participation, legacyTrace].filter((f) =>
+        f.fields.every((field) => cols.has(field)),
+      );
+      const [format] = formats;
+      if (!format || formats.length !== 1)
+        throw new HttpError(
+          409,
+          "Expected one production event format per table.",
+        );
+      const fields = [
+        "business_event_id",
+        "event_revision",
+        "time",
+        ...format.fields,
+        "expected_input_count",
+        "expected_output_count",
+      ];
       if (
         ![
-          ...fields.slice(0, 9),
+          ...fields.slice(0, 3),
           "event_source",
           "event_kind",
           "fullTopic",
@@ -108,37 +198,73 @@ export async function readProductTrace(scope: Scope, options: ReadOptions) {
         .join(",");
       // Bound the entire authorized window. Filtering a former input before revision
       // selection can resurrect a corrected link and omit siblings of a split.
-      const base = `SELECT ${select} FROM "${name}" WHERE "fullTopic"=${literal(topic)} AND "event_source"=${literal(scope.source)} AND "event_kind"='production.step.confirmed' AND "event_schema"=1 AND "time">=${literal(scope.from)} AND "time"<${literal(scope.to)}`;
-      // Include siblings of the selected output and all revisions of every
-      // candidate. Across retained tables reconcile the full bounded scope.
+      const filter = `"fullTopic"=${literal(topic)} AND "event_source"=${literal(scope.source)} AND "event_kind"=${literal(format.kind)} AND "event_schema"=1`;
+      const generic = format === participation;
+      relations.push({ table: name, filter, generic });
+      const bounds = `${filter} AND "time">=${literal(scope.from)} AND "time"<${literal(scope.to)}`;
+      const base = `SELECT ${select} FROM "${name}" WHERE ${bounds}`;
       const ids = scope.productIds.map(literal).join(",");
-      const hit = `case when coil_id in (${ids}) or input_coil_id in (${ids}) then 1 else 0 end`;
-      // QuestDB can fail when partitioning on a nullable string. A visit
-      // without a batch has only its own event revisions as siblings.
-      // This is a candidate filter. projectTrace checks actual batch IDs.
-      const group = `select *,max(${hit}) over (partition by aggregate_id,coalesce(batch_id,business_event_id)) as related from (${base})`;
-      const candidates = `select ${fields.join(",")} from (select *,max(related) over (partition by business_event_id) as needed from (${group})) where needed=1`;
-      const filtered =
-        tables.length === 1 && encodeURIComponent(candidates).length < 7000;
-      const sql = `${filtered ? candidates : base} LIMIT ${options.maxLimit - rows.length + 1}`;
-      const { data, raw } = await options.query(sql);
-      scanned += Math.max(extractScanRowCount(raw) ?? 0, data.length);
-      if (
-        scanned > options.maxScanRows ||
-        data.length + rows.length > options.maxLimit
-      )
-        throw new HttpError(
-          413,
-          "Trace exceeds history limits. Narrow the time range.",
+      const hit = format.hit(ids);
+      let candidates = base;
+      if (tables.length === 1) {
+        if (generic) {
+          // Filter on selective keys first. QuestDB needs SYMBOL on the
+          // left of IN (subquery) for archived STRING identifiers.
+          // Keep siblings, then all revisions even after a change of operation.
+          const operations = `select operation_id from "${name}" where ${hit} and ${bounds}`;
+          const events = `select business_event_id from "${name}" where cast(operation_id as symbol) in (${operations}) and ${bounds}`;
+          candidates = `select ${select} from "${name}" where cast(business_event_id as symbol) in (${events}) and ${bounds}`;
+        }
+        // Keep the original window query for composite legacy batch keys
+        // and long requests where repeating the scope exceeds the URL budget.
+        if (!generic || encodeURIComponent(candidates).length >= 7000) {
+          const group = `select *,max(case when ${hit} then 1 else 0 end) over (partition by ${format.partition}) as related from (${base})`;
+          candidates = `select ${fields.join(",")} from (select *,max(related) over (partition by business_event_id) as needed from (${group})) where needed=1`;
+        }
+      }
+      const filtered = encodeURIComponent(candidates).length < 7000;
+      for (const item of await boundedRead(filtered ? candidates : base)) {
+        // Column 6 is the operation ID in the typed projection.
+        const key = id.safeParse(
+          Array.isArray(item) ? item[generic ? 6 : 0] : undefined,
         );
-      for (const row of data) rows.push(row);
+        if (!key.success) throw new HttpError(409, "Invalid production event.");
+        (generic ? operationKeys : eventKeys).add(key.data);
+        rows.push({ item, generic });
+      }
+    }
+    for (const relation of relations) {
+      const keys = relation.generic ? operationKeys : eventKeys;
+      for (const sql of revisionQueries(relation, keys, scope)) {
+        for (const item of await boundedRead(sql)) {
+          const key = (relation.generic ? slotKey : revisionKey).safeParse(
+            item,
+          );
+          if (!key.success || !keys.has(key.data[2] ?? key.data[0]))
+            throw new HttpError(409, "Invalid revision evidence.");
+          const [event, rev, operation, role] = key.data;
+          const active = role === "planned" ? null : (operation ?? null);
+          const evidence =
+            outside.get(event) ?? new Map<number, string | null>();
+          if (evidence.has(rev) && evidence.get(rev) !== active)
+            throw new HttpError(409, "Conflicting production revisions.");
+          evidence.set(rev, active);
+          outside.set(event, evidence);
+        }
+      }
     }
   }
   const response = {
     source: scope.source,
     from: scope.from,
     to: scope.to,
-    products: projectTrace(scope.source, scope.productIds, rows),
+    products: projectTrace(
+      scope.source,
+      scope.productIds,
+      rows,
+      scope.productType,
+      outside,
+    ),
   };
   if (Buffer.byteLength(JSON.stringify(response)) > options.maxResponseBytes)
     throw new HttpError(413, "Trace exceeds response limit.");
@@ -148,97 +274,197 @@ export async function readProductTrace(scope: Scope, options: ReadOptions) {
 export function projectTrace(
   source: string,
   requested: string[],
-  data: unknown[],
+  data: ArchivedRow[],
+  productType?: string,
+  outside: RevisionEvidence = new Map(),
 ) {
-  const current = new Map<string, Row>(),
+  const current = new Map<string, { row: Row; generic: boolean }>(),
     seen = new Map<string, string>();
-  for (const item of data) {
+  for (const { item, generic } of data) {
     const parsed = tuple.safeParse(item);
     if (!parsed.success) throw new HttpError(409, "Invalid production event.");
     const row = parsed.data;
     const key = JSON.stringify(row.slice(0, 2)),
-      sig = JSON.stringify(row);
-    if (seen.has(key) && seen.get(key) !== sig)
+      sig = JSON.stringify([generic, row]);
+    if (
+      outside.get(row[0])?.has(row[1]) ||
+      (seen.has(key) && seen.get(key) !== sig)
+    )
       throw new HttpError(409, "Conflicting production revisions.");
     seen.set(key, sig);
-    if ((current.get(row[0])?.[1] ?? 0) < row[1]) current.set(row[0], row);
+    if ((current.get(row[0])?.row[1] ?? 0) < row[1])
+      current.set(row[0], { row, generic });
   }
-  const ids = new Set<string>(),
-    groups = new Map<string, Row[]>();
-  const steps = Array.from(current.values(), (r) => {
+
+  // Only current, physical slots can dispute a transformation. Older
+  // revisions and plans must not keep an already corrected operation blocked.
+  const disputed = new Set<string>();
+  for (const [event, revisions] of outside) {
+    const latest = Math.max(...revisions.keys());
+    if ((current.get(event)?.row[1] ?? 0) > latest) continue;
+    current.delete(event);
+    const operation = revisions.get(latest);
+    if (operation) disputed.add(operation);
+  }
+
+  // The SDK treats visits as independent steps. Detect an operation ID
+  // reused for a visit before splitting those steps from transformations.
+  const contexts = new Map<
+    string,
+    { asset: string; time: string; visit: boolean }
+  >();
+  for (const { row, generic } of current.values()) {
+    const [, , occurredAt, , , asset, operation, , role] = row;
+    if (!generic || !operation || role === "planned") continue;
+    // Keep sub-millisecond precision but ignore trailing fractional zeros.
+    const time = occurredAt
+      .replace(/(\.\d*?[1-9])0+Z$/, "$1Z")
+      .replace(/\.0+Z$/, "Z");
+    const prior = contexts.get(operation);
+    if (
+      prior &&
+      (prior.asset !== asset ||
+        prior.time !== time ||
+        prior.visit ||
+        role === "visit")
+    )
+      disputed.add(operation);
+    else contexts.set(operation, { asset, time, visit: role === "visit" });
+  }
+
+  type Identity = { productId: string; productType: string };
+  const known = new Map<string, Identity>();
+  const identify = (productType: string, productId: string) => {
+    const key = JSON.stringify([productType, productId]);
+    known.set(key, { productId, productType });
+    return key;
+  };
+  const expose = ({
+    productId,
+    productType,
+  }: Identity): { productId: string; productType?: string } =>
+    productType === "product" ? { productId } : { productId, productType };
+  type Issue = {
+    assetRef: string;
+    batchId: string | null;
+    status: string;
+    inputs?: number;
+    outputs?: number;
+    expectedInputs?: number | null;
+    expectedOutputs?: number | null;
+    missingInputs?: number;
+    missingOutputs?: number;
+  };
+  const issues = new Map<string, Issue[]>();
+  function warn(id: string, issue: Issue) {
+    const list = issues.get(id) ?? [];
+    list.push(issue);
+    issues.set(id, list);
+  }
+  const steps: Parameters<typeof buildProductTrace>[1][number][] = [];
+  const manifests: Parameters<typeof buildProductTrace>[2][number][] = [];
+  const groups = new Map<
+    string,
+    {
+      assetRef: string;
+      batchId: string;
+      evidenceRef: string;
+      inputs: string[];
+      outputs: string[];
+      mapped: boolean;
+      expectedInputs: number | null;
+      expectedOutputs: number | null;
+      review: boolean;
+    }
+  >();
+  for (const { row, generic } of current.values()) {
     const [
       businessId,
       revision,
       time,
-      productId,
+      external,
       sequence,
       assetRef,
       batch,
-      input,
+      extra,
       status,
-    ] = r;
-    ids.add(productId);
-    const output = !!(
-      batch &&
-      input &&
-      status === "confirmed" &&
-      input !== productId
-    );
-    const operationId = output
-      ? JSON.stringify([assetRef, batch])
-      : JSON.stringify([businessId]);
-    if (output) {
-      ids.add(input!);
-      const group = groups.get(operationId) ?? [];
-      group.push(r);
-      groups.set(operationId, group);
-    }
-    return {
+      expectedInputs,
+      expectedOutputs,
+    ] = row;
+    const parsed = generic
+      ? traceParticipation.safeParse({
+          assetRef,
+          operationId: batch,
+          productType: extra,
+          productId: external,
+          sequence,
+          role: status,
+          expectedInputs: expectedInputs ?? undefined,
+          expectedOutputs: expectedOutputs ?? undefined,
+        })
+      : undefined;
+    if (parsed && !parsed.success)
+      throw new HttpError(409, "Invalid trace participation.");
+    const {
+      role,
+      productType: type,
+      mapped,
+      review,
+    } = parsed
+      ? { ...parsed.data, mapped: null, review: false }
+      : legacyParticipation(external, batch, extra, status);
+    // Keep plans in the archive but never present them as physical evidence.
+    if (role === "planned") continue;
+    const productId = identify(type, external);
+    const disputedSlot = generic && batch !== null && disputed.has(batch);
+    const operationId =
+      role === "visit" || disputedSlot
+        ? JSON.stringify([businessId])
+        : JSON.stringify(
+            generic ? [batch, "participation", source] : [assetRef, batch],
+          );
+    steps.push({
       event: { source, businessId, revision, occurredAt: new Date(time) },
-      productId,
       sequence,
+      productId,
       assetRef,
       operationId,
-      role: output ? ("output" as const) : ("visit" as const),
+      role,
+    });
+    if (review || disputedSlot)
+      warn(productId, { assetRef, batchId: batch, status: "review" });
+    if (role === "visit" || !batch || disputedSlot) continue;
+    const group = groups.get(operationId) ?? {
+      assetRef,
+      batchId: batch,
+      evidenceRef: businessId,
+      inputs: [] as string[],
+      outputs: [] as string[],
+      mapped: !!mapped,
+      expectedInputs,
+      expectedOutputs,
+      review: false,
     };
-  });
-  const manifests: Parameters<typeof buildProductTrace>[2][number][] = [];
-  const issues = new Map<
-    string,
-    {
-      assetRef: string;
-      batchId: string | null;
-      status: string;
-      inputs?: number;
-      outputs?: number;
-      expectedInputs?: number | null;
-      expectedOutputs?: number | null;
-      missingInputs?: number;
-      missingOutputs?: number;
-    }[]
-  >();
-  for (const row of current.values()) {
-    if (
-      row[8] === "review" ||
-      (row[8] === "confirmed" && (!row[6] || !row[7] || row[7] === row[3]))
-    ) {
-      const warnings = issues.get(row[3]) ?? [];
-      warnings.push({ assetRef: row[5], batchId: row[6], status: "review" });
-      issues.set(row[3], warnings);
-    }
+    group.review ||=
+      expectedInputs !== group.expectedInputs ||
+      expectedOutputs !== group.expectedOutputs ||
+      assetRef !== group.assetRef;
+    if (mapped) group.inputs.push(identify("product", mapped));
+    (role === "input" ? group.inputs : group.outputs).push(productId);
+    groups.set(operationId, group);
   }
-  for (const [operationId, group] of groups) {
-    const first = group[0]!,
-      expectedInputs = first[9],
-      expectedOutputs = first[10];
-    const inputs = [...new Set(group.map((r) => r[7]!))],
-      outputs = [...new Set(group.map((r) => r[3]))];
+  for (const [operationId, g] of groups) {
+    const { assetRef, batchId, evidenceRef, expectedInputs, expectedOutputs } =
+      g;
+    const inputs = [...new Set(g.inputs)],
+      outputs = [...new Set(g.outputs)];
     const review =
+      g.review ||
       !expectedInputs ||
       !expectedOutputs ||
-      group.some((r) => r[9] !== expectedInputs || r[10] !== expectedOutputs) ||
-      inputs.length !== 1 ||
-      outputs.length !== group.length ||
+      (g.mapped ? inputs.length !== 1 : inputs.length !== g.inputs.length) ||
+      outputs.length !== g.outputs.length ||
+      inputs.length > expectedInputs ||
       outputs.length > expectedOutputs;
     if (
       review ||
@@ -246,22 +472,21 @@ export function projectTrace(
       outputs.length !== expectedOutputs
     ) {
       const issue = {
-        assetRef: first[5],
-        batchId: first[6],
+        assetRef,
+        batchId,
         status: review ? "review" : "incomplete",
         inputs: inputs.length,
         outputs: outputs.length,
         expectedInputs,
         expectedOutputs,
-        ...(review
-          ? {}
-          : {
+        ...(!review
+          ? {
               missingInputs: expectedInputs! - inputs.length,
               missingOutputs: expectedOutputs! - outputs.length,
-            }),
+            }
+          : {}),
       };
-      for (const p of [...inputs, ...outputs])
-        issues.set(p, [...(issues.get(p) ?? []), issue]);
+      for (const id of [...inputs, ...outputs]) warn(id, issue);
       continue;
     }
     manifests.push({
@@ -269,18 +494,20 @@ export function projectTrace(
       status: "confirmed",
       expectedInputs: inputs,
       expectedOutputs: outputs,
-      evidenceRef: first[0],
-      inputMapping: { productIds: inputs, evidenceRef: first[0] },
+      evidenceRef,
+      ...(g.mapped
+        ? { inputMapping: { productIds: inputs, evidenceRef } }
+        : {}),
     });
   }
   let trace: ReturnType<typeof buildProductTrace>;
   try {
     trace = buildProductTrace(
-      [...ids].map((productId) => ({
+      [...known].map(([productId, p]) => ({
         productId,
         issuer: source,
-        externalId: productId,
-        productType: "product",
+        externalId: p.productId,
+        productType: p.productType,
       })),
       steps,
       manifests,
@@ -294,26 +521,35 @@ export function projectTrace(
   ) =>
     operations
       .flatMap((op) => {
-        const r = groups.get(op.operationId)![0]!;
-        return op[side].map((productId) => ({
-          productId,
-          batchId: r[6],
-          assetRef: r[5],
+        const { batchId, assetRef } = groups.get(op.operationId)!;
+        return op[side].map((id) => ({
+          ...expose(known.get(id)!),
+          batchId,
+          assetRef,
         }));
       })
       .sort((a, b) => a.productId.localeCompare(b.productId));
-  return requested.map((productId) => ({
-    productId,
-    timeline: trace.timeline(productId).map((s) => ({
-      sequence: s.sequence,
-      assetRef: s.assetRef,
-      occurredAt: s.event.occurredAt.toISOString(),
-      batchId: current.get(s.event.businessId)![6],
-      businessId: s.event.businessId,
-      revision: s.event.revision,
-    })),
-    upstream: links(trace.incoming(productId), "expectedInputs"),
-    downstream: links(trace.outgoing(productId), "expectedOutputs"),
-    issues: issues.get(productId) ?? [],
-  }));
+  return requested.flatMap((productId) => {
+    const matches = productType
+      ? [{ productId, productType }]
+      : [...known.values()].filter((p) => p.productId === productId);
+    if (!matches.length) matches.push({ productId, productType: "product" });
+    return matches.map((p) => {
+      const key = JSON.stringify([p.productType, p.productId]);
+      return {
+        ...expose(p),
+        timeline: trace.timeline(key).map((s) => ({
+          sequence: s.sequence,
+          assetRef: s.assetRef,
+          occurredAt: s.event.occurredAt.toISOString(),
+          batchId: current.get(s.event.businessId)!.row[6],
+          businessId: s.event.businessId,
+          revision: s.event.revision,
+        })),
+        upstream: links(trace.incoming(key), "expectedInputs"),
+        downstream: links(trace.outgoing(key), "expectedOutputs"),
+        issues: issues.get(key) ?? [],
+      };
+    });
+  });
 }
