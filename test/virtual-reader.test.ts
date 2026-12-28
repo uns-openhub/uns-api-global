@@ -211,3 +211,74 @@ test("a disconnected client cannot initiate another provider read", async () => 
   await assert.rejects(sources.range(topic, range), { name: "AbortError" });
   assert.equal(calls.length, 0);
 });
+
+test("product details preserve lot IDs and isolate unavailable sections", async () => {
+  const product = { issuer: "mill", productType: "product" };
+  const ops = ["order", "material"].map((id) => ({
+    id,
+    description: id,
+    shape: "Table",
+    product,
+    reads: { latest: false, range: false, aggregates: [] },
+    limits: { maxRows: 1, maxRangeMs: 1, maxBytes: 2048, timeoutMs: 1000 },
+    columns: {
+      productId: { type: "string", description: "Lot" },
+      code: { type: "string", description: "Code" },
+    },
+  }));
+  const definitions = bindVirtualAttributes(
+    "sample",
+    { protocol: 1, operations: ops },
+    {
+      protocol: 1,
+      attributes: ops.map(({ id }) => ({
+        id,
+        operationId: id,
+        topic: "demo/site/" + id,
+      })),
+    },
+  );
+  let forbidden = false;
+  const reader = new VirtualReader(
+    {
+      controllerName: "a",
+      controllerBase: "http://localhost",
+      version: "1",
+      instanceId: "1",
+      launchId: "l",
+    },
+    async () => "reader",
+    65536,
+    async (url, options) => {
+      if (String(url).endsWith("/products"))
+        return Response.json({ protocol: 1, definitions });
+      const { request } = JSON.parse(String(options?.body));
+      assert.deepEqual(request.query, {
+        ...product,
+        mode: "product",
+        productId: "001",
+      });
+      if (request.topic.endsWith("material"))
+        return new Response(null, { status: forbidden ? 403 : 503 });
+      return Response.json({
+        complete: true,
+        rows: [
+          {
+            time: "2026-01-01T00:00:00.000Z",
+            columns: {
+              productId: { type: "string", value: "001" },
+              code: { type: "string", value: "0007" },
+            },
+          },
+        ],
+      });
+    },
+  );
+  const run = () =>
+    reader.productDetails("mill", "001", "user", new AbortController().signal);
+  const result = await run();
+  assert.equal(result.sections[0]?.fields?.[0]?.value, "0007");
+  assert.equal(result.sections[1].status, "unavailable");
+  forbidden = true;
+  await assert.rejects(run(), /403/);
+});
