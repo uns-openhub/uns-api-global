@@ -7,11 +7,7 @@ import {
 } from "../src/product-trace.js";
 
 const projectTrace = (source: string, ids: string[], rows: unknown[]) =>
-  projectRows(
-    source,
-    ids,
-    rows.map((item) => ({ item, generic: false })),
-  );
+  projectRows(source, ids, rows);
 const time = "2026-01-01T10:00:00.000000Z";
 const visit = (n: number, asset: string) => [
   "v" + n,
@@ -20,9 +16,9 @@ const visit = (n: number, asset: string) => [
   "0001",
   n,
   asset,
-  null,
-  null,
-  null,
+  "visit" + n,
+  "product",
+  "visit",
   null,
   null,
 ];
@@ -34,8 +30,21 @@ const split = Array.from({ length: 16 }, (_, n) => [
   1,
   "cut",
   "B",
+  "product",
+  "output",
+  1,
+  16,
+]);
+split.push([
+  "parent",
+  1,
+  time,
   "0001",
-  "confirmed",
+  4,
+  "cut",
+  "B",
+  "product",
+  "input",
   1,
   16,
 ]);
@@ -43,7 +52,7 @@ const scope = parseTrace({
   source: "mes",
   from: time,
   to: "2026-01-02T00:00:00Z",
-  topics: ["enterprise/site/area/line/production/main/completed"],
+  topics: ["enterprise/site/area/line/production/main/trace-step"],
   productIds: ["0001"],
 });
 test("repeat visits stay ordered by source step, split is reversible and replay is idempotent", () => {
@@ -65,7 +74,7 @@ test("repeat visits stay ordered by source step, split is reversible and replay 
   ]);
   assert.deepEqual(parent.issues, []);
 });
-test("partial, uncertain and legacy operations do not assert ancestry", () => {
+test("partial or invalid operations do not assert ancestry", () => {
   const [parent, child] = projectTrace("mes", ["0001", "C1"], split.slice(1));
   assert.deepEqual(parent.downstream, []);
   assert.deepEqual(child.upstream, []);
@@ -84,28 +93,18 @@ test("partial, uncertain and legacy operations do not assert ancestry", () => {
     },
   ]);
   const old = split.map((r) => [...r.slice(0, 9), null, null]);
-  assert.equal(
-    projectTrace("mes", ["0001"], old)[0].issues[0].status,
-    "review",
-  );
-  const review = [...split[0]];
-  review[8] = "review";
-  review[7] = null;
-  assert.equal(
-    projectTrace("mes", ["C0"], [review])[0].issues[0].status,
-    "review",
-  );
+  assert.throws(() => projectTrace("mes", ["0001"], old), /Invalid/);
 });
 test("a later correction supersedes the former parent before projection", () => {
-  const original = [...split[0]];
+  const original = [...split[16]];
   original[10] = 1;
   const corrected = [...original];
   corrected[1] = 2;
-  corrected[7] = "0002";
+  corrected[3] = "0002";
   const [prior, current, child] = projectTrace(
     "mes",
     ["0001", "0002", "C0"],
-    [corrected, original],
+    [corrected, original, [...split[0].slice(0, 10), 1]],
   );
   assert.equal(prior.downstream.length, 0);
   assert.equal(current.downstream.length, 1);
@@ -144,29 +143,26 @@ function archiveOptions() {
     resolve: async () => ["archive"],
     columns: async () =>
       new Set(
-        "event_schema event_kind event_source fullTopic business_event_id event_revision time coil_id step_no aggregate_id batch_id input_coil_id lineage_status expected_input_count expected_output_count".split(
+        "event_schema event_kind event_source fullTopic business_event_id event_revision time product_id step_no asset_ref operation_id product_type participation expected_input_count expected_output_count".split(
           " ",
         ),
       ),
     query: async (sql: string) => {
       assert.ok(sql.includes('"fullTopic"=\'' + scope.topics[0] + "'"));
       assert.ok(sql.includes("\"event_source\"='mes'"));
-      if (sql.startsWith("SELECT business_event_id,event_revision "))
+      if (sql.startsWith("SELECT business_event_id,event_revision,"))
         return { data: [], raw: {} };
-      return { data: split, raw: { count: 16 } };
+      return { data: split, raw: { count: 17 } };
     },
   };
 }
-test("nullable batch keys use the event ID and keep repeat visits separate", async () => {
+test("distinct operation keys select visits and keep repeat visits separate", async () => {
   const result = await readProductTrace(scope, {
     ...archiveOptions(),
     query: async (sql) => {
-      if (sql.startsWith("SELECT business_event_id,event_revision "))
+      if (sql.startsWith("SELECT business_event_id,event_revision,"))
         return { data: [], raw: {} };
-      assert.match(
-        sql,
-        /partition by aggregate_id,coalesce\(batch_id,business_event_id\)/i,
-      );
+      assert.match(sql, /cast\(operation_id as symbol\)/i);
       return { data: [visit(2, "mill"), visit(1, "mill")], raw: { count: 2 } };
     },
   });
@@ -237,7 +233,12 @@ test("typed assembly, replay, plan, missing input and correction", async () => {
           assert.match(sql, /select operation_id from .* where product_id in/);
           assert.match(sql, /cast\(business_event_id as symbol\) in/);
           assert.doesNotMatch(sql, /partition by/i);
-          for (const field of ["fullTopic", "event_source", "event_kind", "event_schema"]) {
+          for (const field of [
+            "fullTopic",
+            "event_source",
+            "event_kind",
+            "event_schema",
+          ]) {
             assert.equal(sql.split('"' + field + '"=').length - 1, 3);
           }
           assert.equal(sql.split('"time">=').length - 1, 3);
@@ -291,38 +292,47 @@ test("later revisions across retained tables remove only obsolete steps and link
         assert.ok(sql.includes('"fullTopic"=\'' + scope.topics[0] + "'"));
         assert.ok(sql.includes("\"event_source\"='mes'"));
         const outside = sql.startsWith(
-          "SELECT business_event_id,event_revision ",
+          "SELECT business_event_id,event_revision,",
         );
         if (outside) {
-          assert.match(
-            sql,
-            /WHERE business_event_id IN \('e0'\) AND "fullTopic"=/,
-          );
+          assert.match(sql, /WHERE operation_id IN \('B'\) AND "fullTopic"=/);
           assert.doesNotMatch(sql, /coil_id/);
           return { data: sql.includes('FROM "current"') ? keys : [], raw: {} };
         }
-        return { data: sql.includes('FROM "history"') ? [first] : [], raw: {} };
+        return {
+          data: sql.includes('FROM "history"')
+            ? [first, [...split[16].slice(0, 10), 1]]
+            : [],
+          raw: {},
+        };
       },
     });
-  assert.equal((await run([["e0", 2]])).products[0].downstream.length, 0);
+  assert.equal(
+    (await run([["e0", 2, "B", "output"]])).products[0].downstream.length,
+    0,
+  );
   assert.equal((await run([])).products[0].downstream.length, 1);
-  await assert.rejects(run([["e0", 1]]), { status: 409 });
-  await assert.rejects(run([["other", 3]]), { status: 409 });
-  await assert.rejects(run([["e0", 2]], { maxScanRows: 1 }), { status: 413 });
-  await assert.rejects(run([["e0", 2]], { maxLimit: 1 }), { status: 413 });
+  await assert.rejects(run([["e0", 1, "B", "output"]]), { status: 409 });
+  await assert.rejects(run([["other", 3, "bad", "output"]]), { status: 409 });
+  await assert.rejects(run([["e0", 2, "B", "output"]], { maxScanRows: 1 }), {
+    status: 413,
+  });
+  await assert.rejects(run([["e0", 2, "B", "output"]], { maxLimit: 1 }), {
+    status: 413,
+  });
 });
 
 test("a superseded member of a split leaves partial evidence, not a confirmed relationship", async () => {
   const result = await readProductTrace(scope, {
     ...archiveOptions(),
     query: async (sql) => ({
-      data: sql.startsWith("SELECT business_event_id,event_revision ")
-        ? [["e9", 2]]
+      data: sql.startsWith("SELECT business_event_id,event_revision,")
+        ? [["e9", 2, "B", "output"]]
         : split,
       raw: {},
     }),
   });
-  assert.equal(result.products[0].issues[0].missingOutputs, 1);
+  assert.equal(result.products[0].issues[0].status, "review");
   assert.deepEqual(result.products[0].downstream, []);
 });
 
@@ -367,10 +377,10 @@ test(
       issuer = "mes",
     ) =>
       query(
-        `INSERT INTO ${name} VALUES ('key',${revision},'2026-01-0${day}T00:00:00Z','X',1,'cut','job','${parent}','confirmed',1,1,'${issuer}','production.step.confirmed',1,'${t}')`,
+        `INSERT INTO ${name} VALUES ('key',${revision},'2026-01-0${day}T00:00:00Z','X',1,'cut','job','product','output',1,1,'${issuer}','production.participation',1,'${t}'),('parent',${revision},'2026-01-0${day}T00:00:00Z','${parent}',1,'cut','job','product','input',1,1,'${issuer}','production.participation',1,'${t}')`,
       );
     await query(
-      `CREATE TABLE ${name} (business_event_id STRING,event_revision LONG,time TIMESTAMP,coil_id STRING,step_no LONG,aggregate_id STRING,batch_id STRING,input_coil_id STRING,lineage_status STRING,expected_input_count LONG,expected_output_count LONG,event_source STRING,event_kind STRING,event_schema LONG,fullTopic SYMBOL) timestamp(time) partition by day bypass wal`,
+      `CREATE TABLE ${name} (business_event_id STRING,event_revision LONG,time TIMESTAMP,product_id STRING,step_no LONG,asset_ref STRING,operation_id STRING,product_type STRING,participation STRING,expected_input_count LONG,expected_output_count LONG,event_source STRING,event_kind STRING,event_schema LONG,fullTopic SYMBOL) timestamp(time) partition by day bypass wal`,
     );
     try {
       await add(1, "A", 1);
@@ -403,22 +413,19 @@ const participant = (
   asset = "mixer",
 ) => {
   const count = role === "input" || role === "output" ? 1 : null;
-  return {
-    generic: true,
-    item: [
-      slot,
-      revision,
-      at,
-      product,
-      1,
-      asset,
-      operation,
-      "lot",
-      role,
-      count,
-      count,
-    ],
-  };
+  return [
+    slot,
+    revision,
+    at,
+    product,
+    1,
+    asset,
+    operation,
+    "lot",
+    role,
+    count,
+    count,
+  ];
 };
 const input = participant("in", "input", "A");
 const output = participant("out", "output", "B");
@@ -433,7 +440,7 @@ test("a time correction must agree across the whole operation before links retur
   assert.deepEqual(b.upstream, []);
   assert.deepEqual(c.downstream, []);
   for (const product of [b, c]) {
-    assert.equal(product.timeline.length, 1);
+    assert.equal(product.timeline.length, product === b ? 1 : 0);
     assert.deepEqual(product.issues, [
       { assetRef: "mixer", batchId: "blend", status: "review" },
     ]);
@@ -459,7 +466,7 @@ test("standalone visits never share an operation, while plans and superseded rev
   const unrelated = participant("repeat", "visit", "D", time, 1, "blend-2");
   const disputed = project(input, output, visit, unrelated);
   for (const product of disputed.slice(0, 3)) {
-    assert.equal(product.timeline.length, 1);
+    assert.equal(product.timeline.length, product === disputed[0] ? 0 : 1);
     assert.equal(product.issues[0].status, "review");
     assert.deepEqual(product.upstream, []);
     assert.deepEqual(product.downstream, []);
@@ -487,7 +494,7 @@ test("standalone visits never share an operation, while plans and superseded rev
 
 test("revision probes split form-encoded keys without losing scope or splitting a literal", async () => {
   const data = Array.from({ length: 42 }, (_, i) => visit(i, "wash"));
-  for (const row of data) row[0] = "key'" + row[0] + "č".repeat(90);
+  for (const row of data) row[6] = "key'" + row[0] + "č".repeat(90);
   const chunks: string[] = [];
   await readProductTrace(scope, {
     ...archiveOptions(),
@@ -495,12 +502,12 @@ test("revision probes split form-encoded keys without losing scope or splitting 
     maxScanRows: 100,
     maxResponseBytes: 100000,
     query: async (sql) => {
-      if (!sql.startsWith("SELECT business_event_id,event_revision "))
+      if (!sql.startsWith("SELECT business_event_id,event_revision,"))
         return { data, raw: {} };
-      assert.match(sql, /WHERE business_event_id IN .* AND "fullTopic"=/);
+      assert.match(sql, /WHERE operation_id IN .* AND "fullTopic"=/);
       assert.match(
         sql,
-        /"event_source"='mes' AND "event_kind"='production.step.confirmed' AND "event_schema"=1/,
+        /"event_source"='mes' AND "event_kind"='production.participation' AND "event_schema"=1/,
       );
       assert.ok(
         new URLSearchParams({
@@ -516,7 +523,7 @@ test("revision probes split form-encoded keys without losing scope or splitting 
   assert.ok(chunks.length > 1);
   for (const row of data)
     assert.equal(
-      chunks.join(" ").split(String(row[0]).replaceAll("'", "''")).length,
+      chunks.join(" ").split(String(row[6]).replaceAll("'", "''")).length,
       2,
     );
 });
