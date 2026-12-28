@@ -171,3 +171,10 @@ test("limits fail closed rather than returning a partial graph", async () => {
       status: 413,
     });
 });
+
+test("current details require exactly one product and no caller-selected provider", () => {
+  const request = { ...scope, details: true, productIds: ["0001"] };
+  assert.deepEqual(parseTrace(request), request);
+  assert.throws(() => parseTrace({ ...request, productIds: ["0001", "0002"] }));
+  assert.throws(() => parseTrace({ ...request, issuer: "another" }));
+});

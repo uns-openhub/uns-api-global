@@ -6,6 +6,7 @@ import {
 } from "@uns-kit/core/runtime/virtual-attributes.js";
 import {
   virtualRequest,
+  virtualProductRequest,
   validateVirtualResult,
   type VirtualRow,
   type VirtualSample,
@@ -93,7 +94,9 @@ export class VirtualReader {
     maxBytes: number,
   ) {
     // PM2 can retain a previous opt-in when an older Controller relaunches the reader.
-    return owner && protocol === `1:${owner.launchId}` ? new VirtualReader(owner, token, maxBytes) : undefined;
+    return owner && protocol === `1:${owner.launchId}`
+      ? new VirtualReader(owner, token, maxBytes)
+      : undefined;
   }
 
   constructor(
@@ -103,7 +106,7 @@ export class VirtualReader {
     private readonly send: typeof fetch = fetch,
   ) {}
   private async post(
-    path: "resolve" | "read",
+    path: "resolve" | "read" | "products",
     input: object,
     bearer: string,
     signal: AbortSignal,
@@ -152,6 +155,89 @@ export class VirtualReader {
       );
     }
   }
+  async productDetails(
+    issuer: string,
+    productId: string,
+    bearer: string,
+    signal: AbortSignal,
+  ) {
+    const data = await this.post(
+      "products",
+      { issuer },
+      bearer,
+      signal,
+      4000,
+      524288,
+    );
+    if (
+      data?.protocol !== 1 ||
+      !Array.isArray(data.definitions) ||
+      data.definitions.length > 8
+    )
+      throw invalid();
+    const seen = new Set<string>();
+    const definitions = (data.definitions as unknown[]).map((raw) => {
+      const parsed = virtualDefinitionSchema.safeParse(raw);
+      if (!parsed.success) throw invalid();
+      const d = parsed.data;
+      if (
+        d.operation.shape !== "Table" ||
+        d.operation.product?.issuer !== issuer ||
+        d.operation.product.productType !== "product" ||
+        seen.has(d.topic)
+      )
+        throw invalid();
+      seen.add(d.topic);
+      return d;
+    });
+    const sections = [];
+    // Bound provider concurrency and isolate outages to the affected section.
+    for (const d of definitions) {
+      const op = d.operation;
+      if (op.shape !== "Table") throw invalid();
+      const request = virtualProductRequest(d, {
+        issuer,
+        productType: "product",
+        productId,
+      });
+      const base = { topic: d.topic, label: op.description };
+      try {
+        const body = await this.post(
+          "read",
+          { request },
+          bearer,
+          signal,
+          op.limits.timeoutMs + 1000,
+          Math.min(op.limits.maxBytes, this.maxBytes),
+        );
+        const row = validateVirtualResult(d, request.query, body).rows[0] as
+          | IUnsTable
+          | undefined;
+        if (!row) {
+          sections.push({ ...base, status: "missing" });
+          continue;
+        }
+        const fields = Object.entries(op.columns)
+          .filter(([name]) => name !== "productId")
+          .map(([name, column]) => ({
+            label: column.description,
+            value: row.columns[name]!.value,
+            unit: column.uom,
+          }));
+        sections.push({ ...base, status: "available", time: row.time, fields });
+      } catch (error) {
+        signal.throwIfAborted();
+        if (error instanceof HttpError && [401, 403].includes(error.status))
+          throw error;
+        sections.push({ ...base, status: "unavailable" });
+      }
+    }
+    const result = { source: issuer, productId, sections };
+    if (Buffer.byteLength(JSON.stringify(result)) > this.maxBytes)
+      throw new HttpError(413, "Product details exceed response limit.");
+    return result;
+  }
+
   async resolve(
     topics: string[],
     bearer: string,

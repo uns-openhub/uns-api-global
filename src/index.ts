@@ -668,12 +668,13 @@ const swaggerDoc = {
     },
     [`${apiBasePath}/batch/trace`]: {
       post: {
-        summary: "Product timeline and direct upstream and downstream links",
+        summary: "Product timeline, links or current details",
         description: "Latest revisions within the selected production event topics and half-open time window. Only confirmed complete transformations produce links. Check issues for incomplete or unverified operations.",
         tags: [catchAll.swaggerTag ?? "CatchAll"],
         requestBody: { required: true, content: { "application/json": { schema: {
           type: "object", additionalProperties: false, required: ["source","topics","productIds","from","to"],
           properties: {
+            details: { type: "boolean", enum: [true], description: "For one confirmed product, return current authorized virtual sections instead of the timeline." },
             source: { type: "string" },
             topics: { type: "array", minItems: 1, maxItems: 32, items: { type: "string" } },
             productIds: { type: "array", minItems: 1, maxItems: 128, items: { type: "string" } },
@@ -1031,6 +1032,15 @@ async function handleApiRequest(event: UnsEvents["apiGetEvent"], requestId: stri
           columns: async table => (await getTableSchema(questdb, table, signal)).columns,
           query: sql => queryQuestDb(questdb, sql, signal),
         });
+        if (scope.details) {
+          res.setHeader("Cache-Control", "no-store");
+          const product = result.products[0];
+          if (!product?.timeline.length) throw new HttpError(404, "No confirmed visit in this scope.");
+          if (!virtualReader) throw new HttpError(503, "Virtual product reads unavailable.");
+          const bearer = extractBearerToken(req.headers["authorization"]) ?? "";
+          res.status(200).json(await virtualReader.productDetails(result.source, product.productId, bearer, signal));
+          return;
+        }
         res.status(200).json(result);
         return;
       }

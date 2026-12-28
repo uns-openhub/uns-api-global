@@ -9,6 +9,7 @@ const id = z
   .refine((v) => v.trim() === v && !/[\x00-\x1f]/.test(v));
 const request = z.strictObject({
   source: id,
+  details: z.literal(true).optional(),
   topics: z
     .array(
       z
@@ -27,6 +28,7 @@ export function parseTrace(body: unknown) {
   const result = request.safeParse(body);
   if (
     !result.success ||
+    (result.data.details && result.data.productIds.length !== 1) ||
     Date.parse(result.data.from) >= Date.parse(result.data.to)
   )
     throw new HttpError(
