@@ -39,7 +39,8 @@ const owner = {
   launchId: "sample-launch",
 };
 test("legacy and unsupported launchers keep ordinary reads without opting into virtual routing", () => {
-  const credentials = async () => assert.fail("launch must not fetch a service token");
+  const credentials = async () =>
+    assert.fail("launch must not fetch a service token");
   const launcher = {
     RTT_NODE: "uns-api-global",
     RTT_INSTANCE_ID: owner.instanceId,
@@ -50,13 +51,38 @@ test("legacy and unsupported launchers keep ordinary reads without opting into v
     UNS_CONTROLLER_PORT: "3201",
   };
   const legacy = routeRegistrationEnvironment(launcher);
-  const managed = routeRegistrationEnvironment({ ...launcher, UNS_ROUTE_TOKEN_FILE: "/fixture" });
-  assert.equal(VirtualReader.forLaunch("1", legacy, credentials, 5000), undefined);
-  assert.equal(VirtualReader.forLaunch(undefined, managed, credentials, 5000), undefined);
-  assert.equal(VirtualReader.forLaunch("2", managed, credentials, 5000), undefined);
-  assert.equal(VirtualReader.forLaunch("1", managed, credentials, 5000), undefined);
-  assert.equal(VirtualReader.forLaunch("1:old-launch", managed, credentials, 5000), undefined);
-  assert.ok(VirtualReader.forLaunch("1:sample-launch", managed, credentials, 5000) instanceof VirtualReader);
+  const managed = routeRegistrationEnvironment({
+    ...launcher,
+    UNS_ROUTE_TOKEN_FILE: "/fixture",
+  });
+  assert.equal(
+    VirtualReader.forLaunch("1", legacy, credentials, 5000),
+    undefined,
+  );
+  assert.equal(
+    VirtualReader.forLaunch(undefined, managed, credentials, 5000),
+    undefined,
+  );
+  assert.equal(
+    VirtualReader.forLaunch("2", managed, credentials, 5000),
+    undefined,
+  );
+  assert.equal(
+    VirtualReader.forLaunch("1", managed, credentials, 5000),
+    undefined,
+  );
+  assert.equal(
+    VirtualReader.forLaunch("1:old-launch", managed, credentials, 5000),
+    undefined,
+  );
+  assert.ok(
+    VirtualReader.forLaunch(
+      "1:sample-launch",
+      managed,
+      credentials,
+      5000,
+    ) instanceof VirtualReader,
+  );
 });
 
 const time = "2026-12-15T08:00:00.000Z";
@@ -150,11 +176,17 @@ test("raw export keeps half-open bounds and Table units without rounding actual 
   assert.equal(stats.limit, 100);
   assert.equal(stats.raw.columns.find((c) => c.name === "kw")?.uom, "kW");
   await assert.rejects(
-    sources.range(topic, { ...opt, range: { ...bounds, to: "2026-12-15T08:00:00.000001Z" } }),
+    sources.range(topic, {
+      ...opt,
+      range: { ...bounds, to: "2026-12-15T08:00:00.000001Z" },
+    }),
     { status: 400 },
   );
   assert.deepEqual(calls, ["range"]);
-  const edge = await subject({ complete: true, rows: [{ ...row, time: "2026-12-15T08:59:59.999Z" }] }).resolve();
+  const edge = await subject({
+    complete: true,
+    rows: [{ ...row, time: "2026-12-15T08:59:59.999Z" }],
+  }).resolve();
   await assert.rejects(edge.range(topic, opt), { status: 502 });
 });
 test("sampling a numeric Table field keeps its units and envelope", async () => {
@@ -168,9 +200,7 @@ test("sampling a numeric Table field keeps its units and envelope", async () => 
   assert.equal(result.stats.sampling.mode, "bucketed");
   assert.equal(result.stats.sampling.transform, "raw");
   assert.equal(result.stats.sampling.requestedMaxPoints, opt.maxPoints);
-  assert.deepEqual(result.data, [
-    [time, 41.25, 41.25, "kW", 40, 42.5],
-  ]);
+  assert.deepEqual(result.data, [[time, 41.25, 41.25, "kW", 40, 42.5]]);
   await assert.rejects(sources.range(topic, { ...opt, column: "stopped" }), {
     status: 400,
   });
@@ -281,4 +311,93 @@ test("product details preserve lot IDs and isolate unavailable sections", async 
   assert.equal(result.sections[1].status, "unavailable");
   forbidden = true;
   await assert.rejects(run(), /403/);
+});
+
+test("discovery is type-scoped and a trace can have no provider", async () => {
+  const reader = new VirtualReader(
+    {
+      controllerName: "a",
+      controllerBase: "http://localhost",
+      version: "1",
+      instanceId: "1",
+      launchId: "l",
+    },
+    async () => "reader",
+    65536,
+    async (url, options) => {
+      assert.match(String(url), /\/products$/);
+      const { issuer, productType } = JSON.parse(String(options?.body));
+      assert.deepEqual([issuer, productType], ["factory", "motor"]);
+      return Response.json({ protocol: 1, definitions: [] });
+    },
+  );
+  const result = await reader.productDetails(
+    "factory",
+    "001",
+    "user",
+    new AbortController().signal,
+    "motor",
+  );
+  assert.deepEqual(result.sections, []);
+  assert.equal(result.productType, "motor");
+});
+
+test("a definition for another product type is refused before a data call", async () => {
+  const defs = bindVirtualAttributes(
+    "assembly",
+    {
+      protocol: 1,
+      operations: [
+        {
+          id: "warranty",
+          description: "Warranty",
+          shape: "Table",
+          product: { issuer: "factory", productType: "pump" },
+          reads: { latest: false, range: false, aggregates: [] },
+          limits: {
+            maxRows: 1,
+            maxRangeMs: 1,
+            maxBytes: 4096,
+            timeoutMs: 1000,
+          },
+          columns: { productId: { type: "string", description: "Serial" } },
+        },
+      ],
+    },
+    {
+      protocol: 1,
+      attributes: [
+        {
+          id: "warranty",
+          operationId: "warranty",
+          topic: "demo/plant/warranty",
+        },
+      ],
+    },
+  );
+  const reader = new VirtualReader(
+    {
+      controllerName: "a",
+      controllerBase: "http://localhost",
+      version: "1",
+      instanceId: "1",
+      launchId: "l",
+    },
+    async () => "reader",
+    65536,
+    async (url) => {
+      assert.match(String(url), /\/products$/);
+      return Response.json({ protocol: 1, definitions: defs });
+    },
+  );
+  await assert.rejects(
+    reader.productDetails(
+      "factory",
+      "001",
+      "user",
+      new AbortController().signal,
+      "motor",
+    ),
+    { status: 502 },
+  );
 });

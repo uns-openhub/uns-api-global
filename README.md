@@ -533,14 +533,49 @@ Every topic requires history access under both the caller's rules and the
 service configuration. The server resolves tables through its history mappings.
 A forbidden topic rejects the entire request before any archive reads.
 
-The response contains one entry in `products` for each distinct requested ID.
+The response separates products by source, product type and string ID.
+Pass `productType` to qualify all requested IDs. Without it, one ID may return
+several entries in `products`. A missing type on a result or link means `product`.
+Use the type from each link when navigating across types.
 `timeline` preserves repeated visits in step order. `upstream` and `downstream`
 list direct links with product ID, batch ID and asset reference. Request the
 returned IDs to continue across more operations. The API reads QuestDB only
-and selects the highest revision per business event in the requested topics
-and interval, including the start and excluding the end.
+and includes the start but excludes the end.
 
-The adapter expects v1 `production.step.confirmed` rows with `coil_id`,
+For new providers, use the UNS Kit `prepareTraceEvent` helper to emit v1
+`production.participation` events. Use one `trace-step` attribute per event
+stream, with a dedicated table format. Each input and output has an explicit
+role, a stable slot within an operation, and both confirmed counts. An assembly
+with several inputs is one operation. Use the same topic, asset and occurrence
+time for every slot of an operation. Give each visit its own operation ID.
+The response retains the `batchId` field for the operation identifier.
+
+If current slots disagree on time or asset, or a visit shares an operation ID
+with another physical step, the API keeps the steps visible, reports `review`
+in `issues` and withholds links for that operation. Higher revisions that bring
+the slots back into agreement restore the links. Planned slots never establish
+physical links.
+
+The reader checks revisions outside the selected window on the same authorized
+topic, source and event format. For legacy steps it filters by event ID and
+reads only the ID and revision. For participation events it filters by distinct
+operation IDs and also reads the operation ID and role to detect conflicting
+steps across window boundaries. Product data from other windows stays out of
+the response. The latest revision wins even when a correction moves a step to
+a different week. The same event revision both inside and outside the window
+returns HTTP 409. Changing an event key or moving to a different topic requires
+explicit retraction by the publisher.
+
+Revision checks apply the key filter first and share the request's query
+limits. QuestDB may still scan old partitions when keys are unindexed.
+
+Send `details: true` for one ID with a confirmed step in this window. Specify
+its type when ambiguous. This separate request discovers authorized virtual
+Tables by issuer and type, then reads the selected product from each provider.
+An empty `sections` array means no matching visible sections. Details are current
+and do not change the archived path.
+
+The compatibility adapter expects v1 `production.step.confirmed` rows with `coil_id`,
 `step_no`, `aggregate_id`, `batch_id`, `input_coil_id` and `lineage_status`.
 A confirmed single input can yield several products. The adapter checks distinct
 membership against `expected_input_count` and `expected_output_count` before
