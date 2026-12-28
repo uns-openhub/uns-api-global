@@ -519,8 +519,8 @@ Use this endpoint to follow confirmed production steps and material transformati
 {
   "source": "plant-mes",
   "topics": [
-    "enterprise/site/area/line/production/main/completed",
-    "enterprise/site/area/cutter/production/main/completed"
+    "enterprise/site/area/line/production/main/trace-step",
+    "enterprise/site/area/cutter/production/main/trace-step"
   ],
   "productIds": ["0001"],
   "from": "2026-11-01T00:00:00Z",
@@ -557,8 +557,7 @@ the slots back into agreement restore the links. Planned slots never establish
 physical links.
 
 The reader checks revisions outside the selected window on the same authorized
-topic, source and event format. For legacy steps it filters by event ID and
-reads only the ID and revision. For participation events it filters by distinct
+topic, source and event format. It filters by distinct
 operation IDs and also reads the operation ID and role to detect conflicting
 steps across window boundaries. Product data from other windows stays out of
 the response. The latest revision wins even when a correction moves a step to
@@ -575,13 +574,8 @@ Tables by issuer and type, then reads the selected product from each provider.
 An empty `sections` array means no matching visible sections. Details are current
 and do not change the archived path.
 
-The compatibility adapter expects v1 `production.step.confirmed` rows with `coil_id`,
-`step_no`, `aggregate_id`, `batch_id`, `input_coil_id` and `lineage_status`.
-A confirmed single input can yield several products. The adapter checks distinct
-membership against `expected_input_count` and `expected_output_count` before
-reporting links. Missing members produce an `incomplete` entry in `issues`
-with missing counts. Ambiguous inputs, conflicting counts and legacy links
-without counts require `review`. Visits remain visible in either case.
+Only production.participation events are accepted. Missing slots yield incomplete operations.
+Conflicting counts require review. Input slots establish ancestry without adding a visit.
 A plan or matching timestamp alone cannot establish a material link.
 
 An empty result means no evidence in this scope. Include every relevant line

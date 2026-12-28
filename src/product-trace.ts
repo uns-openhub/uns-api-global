@@ -1,4 +1,3 @@
-import { legacyTrace, legacyParticipation } from "./legacy-trace.js";
 import {
   traceEventKind,
   traceParticipation,
@@ -67,14 +66,14 @@ const tuple = z.tuple([
   id,
   z.int().nonnegative(),
   id,
-  id.nullable(),
-  id.nullable(),
-  z.string().nullable(),
+  id,
+  id,
+  traceParticipation.shape.role,
   z.int().positive().nullable(),
   z.int().positive().nullable(),
 ]);
 type Row = z.infer<typeof tuple>;
-type ArchivedRow = { item: unknown; generic: boolean };
+
 type Scope = ReturnType<typeof parseTrace>;
 type ReadOptions = {
   maxLimit: number;
@@ -87,10 +86,7 @@ type ReadOptions = {
   ) => Promise<{ data: unknown[]; raw: Record<string, unknown> }>;
 };
 const literal = (s: string) => "'" + s.replaceAll("'", "''") + "'";
-// A legacy event has a stable event ID. A typed operation has a stable
-// operation ID across all its slots, including visits and corrections.
 // Reconcile across window boundaries without fetching other product data.
-const revisionKey = z.tuple([id, z.int().positive()]);
 const slotKey = z.tuple([
   id,
   z.int().positive(),
@@ -98,19 +94,17 @@ const slotKey = z.tuple([
   traceParticipation.shape.role,
 ]);
 type RevisionEvidence = Map<string, Map<number, string | null>>;
-type Relation = { table: string; filter: string; generic: boolean };
+type Relation = { table: string; filter: string };
 
 function* revisionQueries(
-  { table, filter, generic }: Relation,
+  { table, filter }: Relation,
   ids: Set<string>,
   scope: Scope,
 ) {
   if (!ids.size) return;
   // QuestDB evaluates these predicates in order on unindexed history.
   // Reject unrelated keys before inspecting the topic, source and kind.
-  const key = generic ? "operation_id" : "business_event_id";
-  const extra = generic ? ",operation_id,participation" : "";
-  const prefix = `SELECT business_event_id,event_revision${extra} FROM "${table}" WHERE ${key} IN (`;
+  const prefix = `SELECT business_event_id,event_revision,operation_id,participation FROM "${table}" WHERE operation_id IN (`;
   const suffix = `) AND ${filter} AND ("time"<${literal(scope.from)} OR "time">=${literal(scope.to)})`;
   // Measure form encoding like the HTTP transport, including escaped quotes
   // and commas. Leave room for boundedRead's LIMIT and the HTTP parameters.
@@ -136,7 +130,7 @@ function* revisionQueries(
 }
 
 export async function readProductTrace(scope: Scope, options: ReadOptions) {
-  const rows: ArchivedRow[] = [];
+  const rows: unknown[] = [];
   const outside: RevisionEvidence = new Map();
   let scanned = 0;
   let received = 0;
@@ -158,89 +152,68 @@ export async function readProductTrace(scope: Scope, options: ReadOptions) {
     if (!tables.length)
       throw new HttpError(409, "Missing production history mapping.");
     const relations: Relation[] = [];
-    const eventKeys = new Set<string>();
     const operationKeys = new Set<string>();
     for (const name of new Set(tables)) {
       if (!/^[a-zA-Z0-9_-]+$/.test(name))
         throw new HttpError(409, "Invalid history mapping.");
       const cols = await options.columns(name);
-      const formats = [participation, legacyTrace].filter((f) =>
-        f.fields.every((field) => cols.has(field)),
-      );
-      const [format] = formats;
-      if (!format || formats.length !== 1)
-        throw new HttpError(
-          409,
-          "Expected one production event format per table.",
-        );
       const fields = [
         "business_event_id",
         "event_revision",
         "time",
-        ...format.fields,
+        ...participation.fields,
         "expected_input_count",
         "expected_output_count",
       ];
       if (
         ![
-          ...fields.slice(0, 3),
+          ...fields.slice(0, -2),
           "event_source",
           "event_kind",
           "fullTopic",
           "event_schema",
         ].every((k) => cols.has(k))
       )
-        throw new HttpError(409, "Expected a production event table.");
+        throw new HttpError(409, "Expected a production participation table.");
       const select = fields
-        .map((k) =>
-          cols.has(k) ? '"' + k + '"' : "cast(null as long) as " + k,
-        )
+        .map((k) => (cols.has(k) ? `"${k}"` : `cast(null as long) as ${k}`))
         .join(",");
       // Bound the entire authorized window. Filtering a former input before revision
       // selection can resurrect a corrected link and omit siblings of a split.
-      const filter = `"fullTopic"=${literal(topic)} AND "event_source"=${literal(scope.source)} AND "event_kind"=${literal(format.kind)} AND "event_schema"=1`;
-      const generic = format === participation;
-      relations.push({ table: name, filter, generic });
+      const filter = `"fullTopic"=${literal(topic)} AND "event_source"=${literal(scope.source)} AND "event_kind"=${literal(participation.kind)} AND "event_schema"=1`;
+      relations.push({ table: name, filter });
       const bounds = `${filter} AND "time">=${literal(scope.from)} AND "time"<${literal(scope.to)}`;
       const base = `SELECT ${select} FROM "${name}" WHERE ${bounds}`;
       const ids = scope.productIds.map(literal).join(",");
-      const hit = format.hit(ids);
+      const hit = participation.hit(ids);
       let candidates = base;
       if (tables.length === 1) {
-        if (generic) {
-          // Filter on selective keys first. QuestDB needs SYMBOL on the
-          // left of IN (subquery) for archived STRING identifiers.
-          // Keep siblings, then all revisions even after a change of operation.
-          const operations = `select operation_id from "${name}" where ${hit} and ${bounds}`;
-          const events = `select business_event_id from "${name}" where cast(operation_id as symbol) in (${operations}) and ${bounds}`;
-          candidates = `select ${select} from "${name}" where cast(business_event_id as symbol) in (${events}) and ${bounds}`;
-        }
-        // Keep the original window query for composite legacy batch keys
-        // and long requests where repeating the scope exceeds the URL budget.
-        if (!generic || encodeURIComponent(candidates).length >= 7000) {
-          const group = `select *,max(case when ${hit} then 1 else 0 end) over (partition by ${format.partition}) as related from (${base})`;
+        // Filter on selective keys first. QuestDB needs SYMBOL on the
+        // left of IN (subquery) for archived STRING identifiers.
+        // Keep siblings, then all revisions even after a change of operation.
+        const operations = `select operation_id from "${name}" where ${hit} and ${bounds}`;
+        const events = `select business_event_id from "${name}" where cast(operation_id as symbol) in (${operations}) and ${bounds}`;
+        candidates = `select ${select} from "${name}" where cast(business_event_id as symbol) in (${events}) and ${bounds}`;
+        // Fall back to the window query for long requests.
+        if (encodeURIComponent(candidates).length >= 7000) {
+          const group = `select *,max(case when ${hit} then 1 else 0 end) over (partition by ${participation.partition}) as related from (${base})`;
           candidates = `select ${fields.join(",")} from (select *,max(related) over (partition by business_event_id) as needed from (${group})) where needed=1`;
         }
       }
       const filtered = encodeURIComponent(candidates).length < 7000;
       for (const item of await boundedRead(filtered ? candidates : base)) {
         // Column 6 is the operation ID in the typed projection.
-        const key = id.safeParse(
-          Array.isArray(item) ? item[generic ? 6 : 0] : undefined,
-        );
+        const key = id.safeParse(Array.isArray(item) ? item[6] : undefined);
         if (!key.success) throw new HttpError(409, "Invalid production event.");
-        (generic ? operationKeys : eventKeys).add(key.data);
-        rows.push({ item, generic });
+        operationKeys.add(key.data);
+        rows.push(item);
       }
     }
     for (const relation of relations) {
-      const keys = relation.generic ? operationKeys : eventKeys;
-      for (const sql of revisionQueries(relation, keys, scope)) {
+      for (const sql of revisionQueries(relation, operationKeys, scope)) {
         for (const item of await boundedRead(sql)) {
-          const key = (relation.generic ? slotKey : revisionKey).safeParse(
-            item,
-          );
-          if (!key.success || !keys.has(key.data[2] ?? key.data[0]))
+          const key = slotKey.safeParse(item);
+          if (!key.success || !operationKeys.has(key.data[2]))
             throw new HttpError(409, "Invalid revision evidence.");
           const [event, rev, operation, role] = key.data;
           const active = role === "planned" ? null : (operation ?? null);
@@ -274,26 +247,25 @@ export async function readProductTrace(scope: Scope, options: ReadOptions) {
 export function projectTrace(
   source: string,
   requested: string[],
-  data: ArchivedRow[],
+  data: unknown[],
   productType?: string,
   outside: RevisionEvidence = new Map(),
 ) {
-  const current = new Map<string, { row: Row; generic: boolean }>(),
+  const current = new Map<string, Row>(),
     seen = new Map<string, string>();
-  for (const { item, generic } of data) {
+  for (const item of data) {
     const parsed = tuple.safeParse(item);
     if (!parsed.success) throw new HttpError(409, "Invalid production event.");
     const row = parsed.data;
     const key = JSON.stringify(row.slice(0, 2)),
-      sig = JSON.stringify([generic, row]);
+      sig = JSON.stringify(row);
     if (
       outside.get(row[0])?.has(row[1]) ||
       (seen.has(key) && seen.get(key) !== sig)
     )
       throw new HttpError(409, "Conflicting production revisions.");
     seen.set(key, sig);
-    if ((current.get(row[0])?.row[1] ?? 0) < row[1])
-      current.set(row[0], { row, generic });
+    if ((current.get(row[0])?.[1] ?? 0) < row[1]) current.set(row[0], row);
   }
 
   // Only current, physical slots can dispute a transformation. Older
@@ -301,7 +273,7 @@ export function projectTrace(
   const disputed = new Set<string>();
   for (const [event, revisions] of outside) {
     const latest = Math.max(...revisions.keys());
-    if ((current.get(event)?.row[1] ?? 0) > latest) continue;
+    if ((current.get(event)?.[1] ?? 0) > latest) continue;
     current.delete(event);
     const operation = revisions.get(latest);
     if (operation) disputed.add(operation);
@@ -313,9 +285,9 @@ export function projectTrace(
     string,
     { asset: string; time: string; visit: boolean }
   >();
-  for (const { row, generic } of current.values()) {
+  for (const row of current.values()) {
     const [, , occurredAt, , , asset, operation, , role] = row;
-    if (!generic || !operation || role === "planned") continue;
+    if (!operation || role === "planned") continue;
     // Keep sub-millisecond precision but ignore trailing fractional zeros.
     const time = occurredAt
       .replace(/(\.\d*?[1-9])0+Z$/, "$1Z")
@@ -371,13 +343,12 @@ export function projectTrace(
       evidenceRef: string;
       inputs: string[];
       outputs: string[];
-      mapped: boolean;
       expectedInputs: number | null;
       expectedOutputs: number | null;
       review: boolean;
     }
   >();
-  for (const { row, generic } of current.values()) {
+  for (const row of current.values()) {
     const [
       businessId,
       revision,
@@ -386,43 +357,32 @@ export function projectTrace(
       sequence,
       assetRef,
       batch,
-      extra,
-      status,
+      productTypeValue,
+      participationRole,
       expectedInputs,
       expectedOutputs,
     ] = row;
-    const parsed = generic
-      ? traceParticipation.safeParse({
-          assetRef,
-          operationId: batch,
-          productType: extra,
-          productId: external,
-          sequence,
-          role: status,
-          expectedInputs: expectedInputs ?? undefined,
-          expectedOutputs: expectedOutputs ?? undefined,
-        })
-      : undefined;
-    if (parsed && !parsed.success)
+    const parsed = traceParticipation.safeParse({
+      assetRef,
+      operationId: batch,
+      productType: productTypeValue,
+      productId: external,
+      sequence,
+      role: participationRole,
+      expectedInputs: expectedInputs ?? undefined,
+      expectedOutputs: expectedOutputs ?? undefined,
+    });
+    if (!parsed.success)
       throw new HttpError(409, "Invalid trace participation.");
-    const {
-      role,
-      productType: type,
-      mapped,
-      review,
-    } = parsed
-      ? { ...parsed.data, mapped: null, review: false }
-      : legacyParticipation(external, batch, extra, status);
+    const { role, productType: type } = parsed.data;
     // Keep plans in the archive but never present them as physical evidence.
     if (role === "planned") continue;
     const productId = identify(type, external);
-    const disputedSlot = generic && batch !== null && disputed.has(batch);
+    const disputedSlot = disputed.has(batch);
     const operationId =
       role === "visit" || disputedSlot
         ? JSON.stringify([businessId])
-        : JSON.stringify(
-            generic ? [batch, "participation", source] : [assetRef, batch],
-          );
+        : JSON.stringify([batch, "participation", source]);
     steps.push({
       event: { source, businessId, revision, occurredAt: new Date(time) },
       sequence,
@@ -431,16 +391,15 @@ export function projectTrace(
       operationId,
       role,
     });
-    if (review || disputedSlot)
+    if (disputedSlot)
       warn(productId, { assetRef, batchId: batch, status: "review" });
-    if (role === "visit" || !batch || disputedSlot) continue;
+    if (role === "visit" || disputedSlot) continue;
     const group = groups.get(operationId) ?? {
       assetRef,
       batchId: batch,
       evidenceRef: businessId,
       inputs: [] as string[],
       outputs: [] as string[],
-      mapped: !!mapped,
       expectedInputs,
       expectedOutputs,
       review: false,
@@ -449,7 +408,6 @@ export function projectTrace(
       expectedInputs !== group.expectedInputs ||
       expectedOutputs !== group.expectedOutputs ||
       assetRef !== group.assetRef;
-    if (mapped) group.inputs.push(identify("product", mapped));
     (role === "input" ? group.inputs : group.outputs).push(productId);
     groups.set(operationId, group);
   }
@@ -462,7 +420,7 @@ export function projectTrace(
       g.review ||
       !expectedInputs ||
       !expectedOutputs ||
-      (g.mapped ? inputs.length !== 1 : inputs.length !== g.inputs.length) ||
+      inputs.length !== g.inputs.length ||
       outputs.length !== g.outputs.length ||
       inputs.length > expectedInputs ||
       outputs.length > expectedOutputs;
@@ -495,9 +453,6 @@ export function projectTrace(
       expectedInputs: inputs,
       expectedOutputs: outputs,
       evidenceRef,
-      ...(g.mapped
-        ? { inputMapping: { productIds: inputs, evidenceRef } }
-        : {}),
     });
   }
   let trace: ReturnType<typeof buildProductTrace>;
@@ -538,14 +493,17 @@ export function projectTrace(
       const key = JSON.stringify([p.productType, p.productId]);
       return {
         ...expose(p),
-        timeline: trace.timeline(key).map((s) => ({
-          sequence: s.sequence,
-          assetRef: s.assetRef,
-          occurredAt: s.event.occurredAt.toISOString(),
-          batchId: current.get(s.event.businessId)!.row[6],
-          businessId: s.event.businessId,
-          revision: s.event.revision,
-        })),
+        timeline: trace
+          .timeline(key)
+          .filter((s) => s.role !== "input")
+          .map((s) => ({
+            sequence: s.sequence,
+            assetRef: s.assetRef,
+            occurredAt: s.event.occurredAt.toISOString(),
+            batchId: current.get(s.event.businessId)![6],
+            businessId: s.event.businessId,
+            revision: s.event.revision,
+          })),
         upstream: links(trace.incoming(key), "expectedInputs"),
         downstream: links(trace.outgoing(key), "expectedOutputs"),
         issues: issues.get(key) ?? [],
