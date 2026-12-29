@@ -49,27 +49,37 @@ export type CounterDeltaValue = {
   reset: boolean;
 };
 
-type CounterLimits = { maxGapMs: number; rollover?: number };
+type CounterLimits = {
+  maxGapMs: number;
+  rollover?: number;
+  // Omitted by legacy callers, which require continuous coverage.
+  gapCheck?: "continuous" | "boundaries";
+};
 
 // Opt in explicitly. Existing raw and sampled reset policies retain their semantics.
 export function parseCounterLimits(input: Record<string, unknown>, topics: string[], sampledDelta: boolean) {
   const limits = new Map<string, CounterLimits>();
   const gap = input["counterMaxGapMs"];
   const rollover = input["counterRollover"];
-  if (gap === undefined && rollover === undefined) return limits;
+  const gapCheck = input["counterGapCheck"];
+  if (gap === undefined && rollover === undefined && gapCheck === undefined) return limits;
+  if (gapCheck !== undefined && gapCheck !== "continuous" && gapCheck !== "boundaries") {
+    throw new HttpError(400, "Expected counterGapCheck to be continuous or boundaries.");
+  }
   const maxGapMs = toNumber(gap);
   if (!sampledDelta || !topics.length || maxGapMs === null || !Number.isSafeInteger(maxGapMs) || maxGapMs <= 0 ||
       input["counterResetPolicy"] !== undefined || input["resetPolicy"] !== undefined) {
     throw new HttpError(400, "Strict counter reads require sampled delta, positive integer counterMaxGapMs and no reset policy.");
   }
-  for (const topic of topics) limits.set(topic, { maxGapMs });
+  const base: CounterLimits = gapCheck === undefined ? { maxGapMs } : { maxGapMs, gapCheck };
+  for (const topic of topics) limits.set(topic, { ...base });
   if (rollover !== undefined) {
     const entries = typeof rollover === "object" && rollover !== null && !Array.isArray(rollover)
       ? Object.entries(rollover) : topics.map(topic => [topic, rollover] as const);
     for (const [topic, value] of entries) {
       const modulus = toNumber(value);
       if (!limits.has(topic) || modulus === null || modulus <= 0) throw new HttpError(400, "Expected positive counterRollover for requested topics only.");
-      limits.set(topic, { maxGapMs, rollover: modulus });
+      limits.set(topic, { ...base, rollover: modulus });
     }
   }
   return limits;
@@ -1231,8 +1241,10 @@ function buildCounterBoundarySamples(baseSamples: CounterPoint[], resetPolicy: C
       const gap = sample.interior?.gap ?? elapsed;
       const drops = sample.interior?.drops ?? (step < 0 ? 1 : 0);
       const drop = sample.interior?.smallestDrop ?? -step;
-      if (gap > limits.maxGapMs || (drops && (!modulus || modulus - drop > modulus / 10000))) {
-        // Never bridge a missing span or an unexplained reset, even inside a bucket.
+      // Even with reliable endpoints a reset inside the interval invalidates the delta.
+      const brokenCoverage = limits.gapCheck !== "boundaries" && gap > limits.maxGapMs;
+      if (brokenCoverage || (drops && (!modulus || modulus - drop > modulus / 10000))) {
+        // Keep invalid segments separate even when the counter later recovers.
         segment++;
         offset = 0;
       } else if (drops && modulus) {
@@ -1258,7 +1270,7 @@ function buildCounterBoundarySamples(baseSamples: CounterPoint[], resetPolicy: C
   return samples;
 }
 
-function interpolateCounterValue(samples: CounterBoundarySample[], timestampMs: number) {
+function interpolateCounterValue(samples: CounterBoundarySample[], timestampMs: number, maxGapMs?: number) {
   if (!samples.length) return null;
   if (timestampMs < samples[0]!.timestampMs || timestampMs > samples[samples.length - 1]!.timestampMs) return null;
 
@@ -1276,6 +1288,8 @@ function interpolateCounterValue(samples: CounterBoundarySample[], timestampMs: 
   if (after.timestampMs === timestampMs) return after;
   if (after.timestampMs <= before.timestampMs) return before;
 
+  // Exact readings need no interpolation. Never infer a boundary across a long gap.
+  if (maxGapMs !== undefined && after.timestampMs - before.timestampMs > maxGapMs) return null;
   const ratio = (timestampMs - before.timestampMs) / (after.timestampMs - before.timestampMs);
   if (before.segment !== after.segment) return null;
   return { segment: before.segment, unwrappedValue: before.unwrappedValue + (after.unwrappedValue - before.unwrappedValue) * ratio };
@@ -1327,8 +1341,8 @@ export function buildBoundaryCounterDeltaResponse(
 
   for (let bucketStartMs = firstBucketStartMs; bucketStartMs + bucketMs <= toMs; bucketStartMs += bucketMs) {
     const bucketEndMs = bucketStartMs + bucketMs;
-    const startValue = interpolateCounterValue(samples, bucketStartMs);
-    const endValue = interpolateCounterValue(samples, bucketEndMs);
+    const startValue = interpolateCounterValue(samples, bucketStartMs, limits?.maxGapMs);
+    const endValue = interpolateCounterValue(samples, bucketEndMs, limits?.maxGapMs);
     if (startValue === null || endValue === null) continue;
     if (startValue.segment !== endValue.segment) continue;
     const delta = Math.max(0, endValue.unwrappedValue - startValue.unwrappedValue);

@@ -1164,3 +1164,79 @@ test("QuestDB grouped deltas isolate simultaneous counters and prefer fullTopic 
     ]);
   }
 });
+
+test("boundary-only counter quality separates interior gaps from resets and missing edges", () => {
+  const at = (seconds: number) => new Date(seconds * 1000).toISOString();
+  const run = (pairs: [number, number][], gapCheck: "continuous" | "boundaries" = "boundaries") =>
+    buildBoundaryCounterDeltaResponse(
+      {data: pairs.map(([s,v]) => [at(s), v, "kWh"]), raw: {
+        columns: [{name:"timestamp",type:"TIMESTAMP"},{name:"numberValue",type:"DOUBLE"},{name:"uom",type:"STRING"}],
+        count: pairs.length,
+      }}, "select", {from: at(0), to: at(1800)}, resolveTemporalStrategy(rawSchema, "timestamp"),
+      "numberValue", "uom", 900000, "new-value", null, { maxGapMs: 90000, rollover: 100000000, gapCheck },
+    ).data;
+  const inside: [number,number][] = [[0,0],[780,780],[893,893],[899,899],[904,904]];
+  assert.deepEqual(run(inside,"continuous"), []);
+  assert.deepEqual(run(inside), [[at(0),900,"kWh"]]);
+  assert.deepEqual(run([[0,0],[855,855],[945,945],[1800,1800]]), [[at(0),900,"kWh"],[at(900),900,"kWh"]]);
+  assert.deepEqual(run([[0,0],[855,855],[946,946],[1800,1800]]), []);
+  assert.deepEqual(run([[0,0],[768,768],[906,906],[1800,1800]]), []);
+  assert.deepEqual(run([[0,100],[400,500],[550,1],[900,600],[1800,602]]), [[at(900),2,"kWh"]]);
+  assert.deepEqual(run([[0,99999995],[420,99999999],[425,1],[900,69]]), [[at(0),74,"kWh"]]);
+  assert.deepEqual(run([[0,99999995],[895,99999995],[905,69],[1800,69]]), [[at(0),37,"kWh"],[at(900),37,"kWh"]]);
+  assert.deepEqual(run([[0,1],[870,500],[930,2],[1800,6]]), []);
+  assert.deepEqual(run([[0,1],[899,2]]), []);
+});
+
+test("compact counter quality rejects hidden resets, preserves rollover and checks boundary interpolation", () => {
+  const at = (s: number) => new Date(s*1000).toISOString();
+  const run = (rows: number[][]) => buildBoundaryCounterDeltaResponse(
+    { data: rows.map(([b,s,e,a,z,n,lo,hi,g,d,drop]) =>
+      [b!*1000,"kWh",s!*1000,e!*1000,a,z,n,n,lo,hi,g!*1000,d,drop ?? null,0]), raw: { count: rows.length } },
+    "select", { from: at(0), to: at(1800) }, resolveTemporalStrategy(rawSchema, "timestamp"),
+    "numberValue","uom",900000,"new-value",null,{ maxGapMs:90000,rollover:100000000,gapCheck:"boundaries" },true,
+  ).data;
+  const next = [900,900,900,600,600,1,600,600,0,0];
+  const end = [1800,1800,1800,602,602,1,602,602,0,0];
+  assert.deepEqual(run([[0,0,899,100,599,180,100,599,113,0],next,end]), [[at(0),500,"kWh"],[at(900),2,"kWh"]]);
+  assert.deepEqual(run([[0,0,899,100,599,180,1,599,113,1,499],next,end]), [[at(900),2,"kWh"]]);
+  assert.deepEqual(run([[0,0,768,1,20,150,1,20,10,0],[900,906,906,50,50,1,50,50,0,0],end]), []);
+  assert.deepEqual(run([[0,0,899,99999995,69,150,1,99999999,15,1,99999998],
+    [900,900,900,69,69,1,69,69,0,0]]), [[at(0),74,"kWh"]]);
+});
+
+test("boundary gap mode requires strict sampled delta and survives per-topic rollover selection", () => {
+  const request = {counterGapCheck:"boundaries", counterMaxGapMs:150000, counterRollover:{a:100000000}};
+  const limits = parseCounterLimits(request, ["a", "b"], true);
+  assert.deepEqual(limits.get("a"), {gapCheck:"boundaries", maxGapMs:150000, rollover:100000000});
+  assert.deepEqual(limits.get("b"), {gapCheck:"boundaries", maxGapMs:150000});
+  assert.deepEqual(parseCounterLimits({counterGapCheck:"continuous", counterMaxGapMs:"90000"},["a"],true).get("a"),
+    {gapCheck:"continuous", maxGapMs:90000});
+  for (const counterGapCheck of ["boundary", "", null, true, ["boundaries"]]) {
+    assert.throws(() => parseCounterLimits({...request,counterGapCheck},["a"],true),{status:400});
+  }
+  assert.throws(() => parseCounterLimits({counterGapCheck:"boundaries"},["a"],true),{status:400});
+  assert.throws(() => parseCounterLimits(request,["a"],false),{status:400});
+  assert.throws(() => parseCounterLimits({...request,counterResetPolicy:"new-value"},["a"],true),{status:400});
+});
+
+test("150 s is the full interpolation span; a reset invalidates even a short span", () => {
+  const at = (ms: number) => new Date(ms).toISOString();
+  const run = (pairs: [number,number][]) => buildBoundaryCounterDeltaResponse(
+    { data:pairs.map(([ms,v])=>[at(ms),v,"kWh"]), raw:{columns:[
+      {name:"timestamp",type:"TIMESTAMP"},{name:"numberValue",type:"DOUBLE"},{name:"uom",type:"STRING"}
+    ],count:pairs.length}}, "select", {from:at(0),to:at(1800000)},resolveTemporalStrategy(rawSchema,"timestamp"),
+    "numberValue","uom",900000,"new-value",null,parseCounterLimits({
+      counterGapCheck:"boundaries",counterMaxGapMs:"150000",counterRollover:"100000000"
+    },["a"],true).get("a"),
+  ).data;
+  for (const gap of [138000,139000,146000,150000]) {
+    assert.deepEqual(run([[0,0],[765000,765],[765000+gap,765+gap/1000],[1800000,1800]]),
+      [[at(0),900,"kWh"],[at(900000),900,"kWh"]]);
+  }
+  assert.deepEqual(run([[0,0],[765000,765],[915001,916],[1800000,1800]]),[]);
+  assert.deepEqual(run([[0,0],[765000,765],[910000,10],[1800000,1800]]),[]);
+  assert.deepEqual(run([[0,100],[50000,101],[780000,102],[810000,0],[900000,110],[1800000,120]]),
+    [[at(900000),10,"kWh"]]);
+  assert.deepEqual(run([[0,99999995],[900000,69]]),[[at(0),74,"kWh"]]);
+});
