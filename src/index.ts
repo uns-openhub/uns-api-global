@@ -481,7 +481,11 @@ const swaggerDoc = {
           },
           {
             name: "counterMaxGapMs", in: "query", schema: { type: "integer", minimum: 1 },
-            description: "Strict bucketed delta. Omit buckets spanning gaps longer than this or unexplained resets.",
+            description: "Maximum gap in milliseconds for sampled delta. Unexplained resets always invalidate the bucket.",
+          },
+          {
+            name: "counterGapCheck", in: "query", schema: { type: "string", enum: ["continuous", "boundaries"] },
+            description: "Requires counterMaxGapMs. Check all gaps (continuous, default) or only the spans used to interpolate bucket boundaries (boundaries).",
           },
           {
             name: "counterRollover", in: "query", schema: { type: "number" },
@@ -760,7 +764,8 @@ const swaggerDoc = {
                     enum: ["new-value", "null"],
                     description: "Counter reset handling for transform=delta",
                   },
-                  counterMaxGapMs: { type: "integer", minimum: 1, description: "Strict bucketed delta. Omit gaps and unexplained resets. Do not combine with counterResetPolicy." },
+                  counterMaxGapMs: { type: "integer", minimum: 1, description: "Maximum gap in milliseconds for sampled delta. Unexplained resets always invalidate the bucket. Do not combine with counterResetPolicy." },
+                  counterGapCheck: { type: "string", enum: ["continuous", "boundaries"], description: "Requires counterMaxGapMs. Check all gaps (continuous, default) or only the spans used to interpolate bucket boundaries (boundaries)." },
                   counterRollover: { oneOf: [{ type: "number" }, { type: "object", additionalProperties: { type: "number" } }], description: "Positive modulus or map keyed by requested topic. Requires counterMaxGapMs. Maximum wrap step 0.01%." },
                   column: { type: "string", description: "Numeric QuestDB column to sample when the table contains multiple numeric columns" },
                   dedupe: { type: "boolean", description: "Deduplicate rows per interval (default true, default false for transform=delta)" },

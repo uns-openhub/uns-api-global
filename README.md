@@ -482,9 +482,20 @@ every counter sample to the client. The following request returns up to four
 ```
 
 - A positive integer `counterMaxGapMs` enables strict checks for sampled delta
-  queries. A gap **greater** than the limit invalidates every bucket it crosses,
+  queries. By default (`counterGapCheck: "continuous"`), a gap **greater**
+  than the limit invalidates every bucket it crosses,
   even when both bucket boundaries have readings. Missing buckets are omitted.
   Join series by timestamp and preserve missing values as unknown.
+- For cumulative meters, set `counterGapCheck: "boundaries"` with
+  `counterMaxGapMs: 150000` and `bucketMs: 900000` to check quarter-hour
+  boundaries. Both GET and batch range support this setting. Each boundary
+  requires an exact reading or two readings bracketing it at most 150 seconds
+  apart in total. The API never extrapolates. A longer gap entirely inside
+  the quarter is allowed. Observed resets still invalidate the affected
+  delta. A reset that happens and recovers entirely between two observations
+  cannot be detected. Use continuous checks when this risk is unacceptable.
+  Verify `stats.sampling.counterLimits.gapCheck` is `"boundaries"` before
+  relying on this mode with an older reader.
 - Optional `counterRollover` is the exclusive modulus in register units. Pass a
   single positive number for all requested topics or a map of exact topic names
   in batch requests. On a single history GET use the numeric query parameter.
