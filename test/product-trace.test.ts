@@ -609,3 +609,122 @@ test(
     }
   },
 );
+
+const measurement = "enterprise/site/area/line/drive/main/speed";
+const measurementColumns = [
+  "measurement_topic",
+  "measurement_from",
+  "measurement_to",
+  "measurement_quality",
+];
+const start = "2026-01-01T08:30:00Z";
+const end = "2026-01-01T09:00:00Z";
+
+test("only the unambiguous, authorized interval of the winning visit revision is linked", async () => {
+  const base = archiveOptions();
+  const a = visit(4, "mill");
+  const valid = [...a, measurement, start, end, "estimated"];
+  async function timeline(data: unknown[][], grant = true) {
+    return (
+      await readProductTrace(scope, {
+        ...base,
+        columns: async () =>
+          new Set([...(await base.columns()), ...measurementColumns]),
+        canReadMeasurement: (t) => grant && t === measurement,
+        query: async (sql) =>
+          sql.startsWith("SELECT business_event_id,event_revision,")
+            ? { raw: {}, data: [] }
+            : { raw: {}, data },
+      })
+    ).products[0]!.timeline;
+  }
+  assert.deepEqual((await timeline([valid, valid]))[0]?.measurement, {
+    topic: measurement,
+    from: start,
+    to: end,
+    quality: "estimated",
+  });
+  for (const rows of [
+    [valid, [a[0], 2, ...a.slice(2), null, null, null, null]],
+    [valid, [...a, measurement, start, end, "confirmed"]],
+    [[...a, measurement, end, start, "confirmed"]],
+    [[...a, measurement, start, end, "unknown"]],
+    [[...a, measurement, null, end, "estimated"]],
+  ]) {
+    const result = await timeline(rows);
+    assert.equal(result.length, 1);
+    assert.equal("measurement" in result[0]!, false);
+  }
+  assert.equal(
+    JSON.stringify(await timeline([valid], false)).includes(measurement),
+    false,
+  );
+});
+
+test(
+  "QuestDB keeps separate windows on repeat visits without extra queries",
+  { skip: !process.env["HISTORY_TEST_QUESTDB"] },
+  async () => {
+    const { name, query } = localTable("visits");
+    const columns =
+      "business_event_id STRING,event_revision LONG,time TIMESTAMP,product_id STRING,step_no LONG,asset_ref STRING,operation_id STRING,product_type STRING,participation STRING,expected_input_count LONG,expected_output_count LONG,event_source STRING,event_kind STRING,event_schema LONG,fullTopic SYMBOL,measurement_topic STRING,measurement_from STRING,measurement_to STRING,measurement_quality STRING";
+    await query(
+      "CREATE TABLE " +
+        name +
+        " (" +
+        columns +
+        ") timestamp(time) partition by day bypass wal",
+    );
+    try {
+      const options = {
+        ...archiveOptions(),
+        resolve: async () => [name],
+        columns: async () =>
+          new Set(columns.split(",").map((d) => d.split(" ")[0]!)),
+        query,
+      };
+      const values = [4, 7].map(
+        (n) =>
+          "('v" +
+          n +
+          "',1,'" +
+          time +
+          "','0001'," +
+          n +
+          ",'mill','op" +
+          n +
+          "','product','visit',null,null,'mes','production.participation',1,'" +
+          scope.topics[0] +
+          "','" +
+          measurement +
+          "','2026-01-01T0" +
+          n +
+          ":00:00Z','2026-01-01T0" +
+          n +
+          ":30:00Z','confirmed')",
+      );
+      await query("INSERT INTO " + name + " VALUES " + values.join(","));
+      let count = 0;
+      const result = await readProductTrace(scope, {
+        ...options,
+        canReadMeasurement: (t) => t === measurement,
+        query: (sql) => {
+          count++;
+          return query(sql);
+        },
+      });
+      assert.equal(count, 2);
+      assert.deepEqual(
+        result.products[0]!.timeline.map((s) => s.measurement?.from),
+        ["2026-01-01T04:00:00Z", "2026-01-01T07:00:00Z"],
+      );
+      assert.ok(
+        !JSON.stringify(await readProductTrace(scope, options)).includes(
+          measurement,
+        ),
+      );
+    } finally {
+      await query("DROP TABLE " + name);
+    }
+  },
+);

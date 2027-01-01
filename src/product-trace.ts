@@ -75,7 +75,30 @@ const tuple = z.tuple([
 type Row = z.infer<typeof tuple>;
 
 type Scope = ReturnType<typeof parseTrace>;
+const visitColumns = [
+  "measurement_topic",
+  "measurement_from",
+  "measurement_to",
+  "measurement_quality",
+];
+const interval = z
+  .object({
+    topic: request.shape.topics.element.refine(
+      (path) =>
+        !/[\x00-\x1f\\?%]/.test(path) &&
+        !path.split("/").some((part) => part === "." || part === ".."),
+    ),
+    from: z.iso.datetime({ offset: true }),
+    to: z.iso.datetime({ offset: true }),
+    quality: z.enum(["confirmed", "estimated"]),
+  })
+  .refine(({ from, to }) => {
+    const ms = Date.parse(to) - Date.parse(from);
+    return ms > 0 && ms <= 31 * 86400000;
+  });
+type Measurement = z.infer<typeof interval>;
 type ReadOptions = {
+  canReadMeasurement?: (topic: string) => boolean;
   maxLimit: number;
   maxScanRows: number;
   maxResponseBytes: number;
@@ -131,6 +154,9 @@ function* revisionQueries(
 
 export async function readProductTrace(scope: Scope, options: ReadOptions) {
   const rows: unknown[] = [];
+  // A correction may remove a window. Never reuse evidence from an older
+  // revision, another visit to the same asset or a conflicting replica.
+  const measurements = new Map<string, Measurement | null>();
   const outside: RevisionEvidence = new Map();
   let scanned = 0;
   let received = 0;
@@ -175,6 +201,12 @@ export async function readProductTrace(scope: Scope, options: ReadOptions) {
         ].every((k) => cols.has(k))
       )
         throw new HttpError(409, "Expected a production participation table.");
+      const eventWidth = fields.length;
+      const includeWindow =
+        !scope.details &&
+        options.canReadMeasurement &&
+        visitColumns.every((column) => cols.has(column));
+      if (includeWindow) fields.push(...visitColumns);
       const select = fields
         .map((k) => (cols.has(k) ? `"${k}"` : `cast(null as long) as ${k}`))
         .join(",");
@@ -206,7 +238,33 @@ export async function readProductTrace(scope: Scope, options: ReadOptions) {
         const key = id.safeParse(Array.isArray(item) ? item[6] : undefined);
         if (!key.success) throw new HttpError(409, "Invalid production event.");
         operationKeys.add(key.data);
-        rows.push(item);
+        if (
+          Array.isArray(item) &&
+          options.canReadMeasurement &&
+          !scope.details
+        ) {
+          const slot = JSON.stringify(item.slice(0, 2));
+          let evidence: Measurement | null = null;
+          if (includeWindow) {
+            const [topic, from, to, quality] = item.slice(eventWidth);
+            const m = interval.safeParse({ topic, from, to, quality });
+            if (m.success && options.canReadMeasurement(m.data.topic))
+              evidence = m.data;
+          }
+          const prior = measurements.get(slot);
+          measurements.set(
+            slot,
+            prior === undefined ||
+              JSON.stringify(prior) === JSON.stringify(evidence)
+              ? evidence
+              : null,
+          );
+        }
+        rows.push(
+          includeWindow && Array.isArray(item)
+            ? item.slice(0, eventWidth)
+            : item,
+        );
       }
     }
     for (const relation of relations) {
@@ -237,6 +295,7 @@ export async function readProductTrace(scope: Scope, options: ReadOptions) {
       rows,
       scope.productType,
       outside,
+      measurements,
     ),
   };
   if (Buffer.byteLength(JSON.stringify(response)) > options.maxResponseBytes)
@@ -250,6 +309,7 @@ export function projectTrace(
   data: unknown[],
   productType?: string,
   outside: RevisionEvidence = new Map(),
+  measurements: ReadonlyMap<string, Measurement | null> = new Map(),
 ) {
   const current = new Map<string, Row>(),
     seen = new Map<string, string>();
@@ -484,6 +544,12 @@ export function projectTrace(
         }));
       })
       .sort((a, b) => a.productId.localeCompare(b.productId));
+  function visitLink(event: string, revision: number) {
+    const measurement = measurements.get(JSON.stringify([event, revision]));
+    return measurement && !disputed.has(current.get(event)![6])
+      ? { measurement }
+      : {};
+  }
   return requested.flatMap((productId) => {
     const matches = productType
       ? [{ productId, productType }]
@@ -503,6 +569,7 @@ export function projectTrace(
             batchId: current.get(s.event.businessId)![6],
             businessId: s.event.businessId,
             revision: s.event.revision,
+            ...visitLink(s.event.businessId, s.event.revision),
           })),
         upstream: links(trace.incoming(key), "expectedInputs"),
         downstream: links(trace.outgoing(key), "expectedOutputs"),
