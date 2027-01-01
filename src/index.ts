@@ -5,6 +5,7 @@ import { readBoundedBase, checkFiveMinuteViews, combinedFiveMinuteSql, type Five
 import { mapHistoryRequests } from "./history-request-work.js";
 import { BackgroundCacheSeed } from "./background-cache-seed.js";
 import { BoundedTopicRefresh, topicSubscriptionDelta } from "./bounded-topic-refresh.js";
+import { buildDataColumnList, readTableView, tableViewParams } from './table-view.js';
 import { rawExportRange, completeRawExportPage, cancelRawExportOnDisconnect } from './raw-export-window.js';
 import { BudgetedFallbackRotation } from "./budgeted-fallback-rotation.js";
 import { ControllerServiceRegistration } from './controller-service-registration.js';
@@ -444,6 +445,7 @@ const swaggerDoc = {
             schema: { type: "number" },
             description: `Raw row limit (default ${questdb.defaultLimit}, max ${questdb.maxLimit}); exportWindow=half-open supports bounded complete Raw exports`,
           },
+          ...tableViewParams.map(({name,type,description}) => ({name, in: "query", required: false, schema: {type}, description})),
           {
             name: "exportWindow", in: "query", required: false,
             schema: { type: "string", enum: ["half-open"] },
@@ -872,6 +874,7 @@ const catchAllRegistrationOptions: Parameters<typeof apiInput.registerCatchAll>[
       required: false,
       description: `Raw row limit (default ${questdb.defaultLimit}, max ${questdb.maxLimit}); exportWindow=half-open supports bounded complete Raw exports`,
     },
+    ...tableViewParams.map(param => ({...param, required: false})),
     {
       name: "exportWindow", type: "string", required: false,
       description: "half-open: complete Raw window reads with exclusive To and precise UTC bounds; requires dedupe=false. Existing limits remain enforced.",
@@ -1161,7 +1164,7 @@ async function handleApiRequest(event: UnsEvents["apiGetEvent"], requestId: stri
           range, limit, aggregate, column: requestedMetricColumn, maxPoints: requestedMaxPoints,
           bucketMs: requestedBucketMs, envelope: toBoolean(query?.["envelope"]),
           incompatible: !!(summaryOnly || transform !== "raw" || timeField === "interval"
-            || query?.["table"] || query?.["sessionId"]),
+            || query?.["tableView"] !== undefined || query?.["table"] || query?.["sessionId"]),
         });
         if (Buffer.byteLength(JSON.stringify({data, stats})) > questdb.maxResponseBytes)
           throw new HttpError(413, "Virtual response exceeds maxResponseBytes.");
@@ -1192,6 +1195,17 @@ async function handleApiRequest(event: UnsEvents["apiGetEvent"], requestId: stri
     }, async (tables, missingTables) => {
       const { source, schema: tableSchema } = combineHistorySchemas(tables, await mapHistoryRequests(tables, 1, name => readHistory([name], "schema", () => getTableSchema(questdb, name, historyCancellation?.signal)), historyCancellation?.signal), mappings);
       assertHistoryTransform(source, transform);
+      if (query["tableView"] !== undefined) {
+        const payload = await readTableView({
+          query, source, schema: tableSchema, parsed: parsedPath, range: exportRange, limit,
+          maxScanRows: questdb.maxScanRows, maxResponseBytes: questdb.maxResponseBytes,
+          history: historySourceMetadata(tables, mappings, missingTables),
+          read: sql => readHistory(tables, "query", () => dataQuery(sql, dataSignal)),
+        });
+        res.setHeader("Cache-Control", "no-store");
+        res.status(200).json(payload);
+        return;
+      }
       const tableColumns = tableSchema.columns;
       const temporal = resolveTemporalStrategy(tableColumns, exportRange ? "timestamp" : timeField);
       const dedupeApplied = canApplyDedupe(dedupeRequested, tableColumns);
@@ -2993,34 +3007,6 @@ function escapeLiteral(value: string): string {
 
 function quoteIdentifier(identifier: string): string {
   return `"${identifier.replace(/"/g, '""')}"`;
-}
-
-function buildDataColumnList(columns: Set<string>): string[] {
-  const preferredOrder = [
-    "topic",
-    "attribute",
-    "asset",
-    "objectType",
-    "objectId",
-    "valueType",
-    "value",
-    "numberValue",
-    "stringValue",
-    "uom",
-    "intervalStart",
-    "intervalEnd",
-    "time",
-    "timestamp",
-    "interval",
-  ];
-  const knownSet = new Set(preferredOrder);
-  const selected = preferredOrder.filter(column => columns.has(column));
-  // Append any custom/dynamic columns not in the known list (e.g. batchId,
-  // materialId, recipeId, event, quantity — from table-type attributes).
-  const custom = Array.from(columns).filter(col => !knownSet.has(col)).sort();
-  const result = [...selected, ...custom];
-  if (result.length) return result;
-  return ["timestamp"];
 }
 
 function buildDedupePartitionColumns(columns: Set<string>): string[] {
