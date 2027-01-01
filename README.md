@@ -403,7 +403,10 @@ Up to 50,000 rows or the configured scan budget, whichever is smaller, are suppo
   with first time, last time and number of records. Each requested field adds
   first value, minimum, time of minimum, maximum, time of maximum, last value and
   valid count. Times are microsecond offsets from `from` rounded down to a
-  millisecond. Acquisition gaps split buckets.
+  millisecond. Acquisition gaps split buckets. The API negotiates Brotli or
+  gzip with the browser via `Accept-Encoding` for line responses. The same
+  JSON and response size limit apply before compression. No custom decoder
+  or additional query parameter is needed in Explore.
 - `tableView=states` returns runs of equal values. `tableView=events` preserves
   discrete occurrences. Request one field at a time. Rows contain first and last
   ISO timestamps, label and count. When the lane exceeds `pixels` (2–1200),
