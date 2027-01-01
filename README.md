@@ -561,6 +561,19 @@ with several inputs is one operation. Use the same topic, asset and occurrence
 time for every slot of an operation. Give each visit its own operation ID.
 The response retains the `batchId` field for the operation identifier.
 
+To link a step to Explore, a provider can archive four additional string
+columns on that same event revision. For example, use
+`measurement_topic` = `enterprise/site/area/line/drive/main/speed`,
+`measurement_from` = `2026-01-01T04:00:00Z`,
+`measurement_to` = `2026-01-01T04:30:00Z` and
+`measurement_quality` = `confirmed` or `estimated`. Supply the actual signal
+window, up to 31 days, with explicit time zones. Confirmation times and
+neighbouring visits do not define its bounds. A correction must carry its
+own evidence. When the signal is readable and history is enabled, the step
+can include `measurement: { topic, from, to, quality }`. Missing, conflicting
+or invalid evidence leaves the step visible without a link. Opening the
+link requires the usual independent authorization for signal history.
+
 If current slots disagree on time or asset, or a visit shares an operation ID
 with another physical step, the API keeps the steps visible, reports `review`
 in `issues` and withholds links for that operation. Higher revisions that bring

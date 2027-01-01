@@ -1029,6 +1029,7 @@ async function handleApiRequest(event: UnsEvents["apiGetEvent"], requestId: stri
         const { from, to } = normalizeRange(scope.from, scope.to, questdb);
         const { signal } = historyCancellation = cancelRawExportOnDisconnect(res);
         const result = await readProductTrace({ ...scope, from: from!, to: to! }, {
+          canReadMeasurement: topic => isTopicAllowedByAccessRules(topic, rules) && isHistoryAllowed(dataSources, topic),
           maxLimit: questdb.maxLimit, maxScanRows: questdb.maxScanRows, maxResponseBytes: questdb.maxResponseBytes,
           resolve: async topic => {
             const table = resolveTablePrefix(dataSources, topic);
