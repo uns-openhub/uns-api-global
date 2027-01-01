@@ -387,6 +387,32 @@ fail explicitly rather than download an incomplete result. These separate reads
 are not a transactionally frozen database snapshot; keep historical data stable
 during export. Existing non-export requests retain their inclusive time bounds.
 
+### Fixed table previews
+
+Use separate GET requests on the same authorized topic with `exportWindow=half-open`,
+`from`, `to`, `dedupe=false`, `timeField=timestamp` and `limit=100`.
+Use `stats.tableView.total` for the number of source rows. Each projection
+uses the same bounds and table selection. Request a new window if the count,
+schema or mapped tables change. These reads assume a stable historical window.
+Up to 50,000 rows or the configured scan budget, whichever is smaller, are supported.
+
+- `tableView=page&offset=0` returns raw rows newest first. Increase the offset
+  by 100 for the next page. Equal timestamps remain separate.
+- `tableView=lines&fields=["speed"]&pixels=1000&gapMs=1500` accepts up to six
+  numeric columns per request. Encode the JSON array in the URL. Each row starts
+  with first time, last time and number of records. Each requested field adds
+  first value, minimum, time of minimum, maximum, time of maximum, last value and
+  valid count. Times are microsecond offsets from `from` rounded down to a
+  millisecond. Acquisition gaps split buckets.
+- `tableView=states` returns runs of equal values. `tableView=events` preserves
+  discrete occurrences. Request one field at a time. Rows contain first and last
+  ISO timestamps, label and count. When the lane exceeds `pixels` (2–1200),
+  `stats.tableView.dense` is true and rows additionally contain the last label,
+  number of transitions and non-null count. Zoom or read raw pages for detail.
+
+Page through the table independently of the chart. For complete raw exports
+use the original half-open window contract without `tableView`.
+
 Deploy this API capability before a Controller that requires its completeness
 proof for Raw Excel export. An older Controller remains compatible.
 
