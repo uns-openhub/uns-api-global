@@ -5,6 +5,7 @@ import { readBoundedBase, checkFiveMinuteViews, combinedFiveMinuteSql, type Five
 import { mapHistoryRequests } from "./history-request-work.js";
 import { BackgroundCacheSeed } from "./background-cache-seed.js";
 import { BoundedTopicRefresh, topicSubscriptionDelta } from "./bounded-topic-refresh.js";
+import { encodeTableLines } from './table-lines-encoding.js';
 import { buildDataColumnList, readTableView, tableViewParams } from './table-view.js';
 import { rawExportRange, completeRawExportPage, cancelRawExportOnDisconnect } from './raw-export-window.js';
 import { BudgetedFallbackRotation } from "./budgeted-fallback-rotation.js";
@@ -1196,14 +1197,26 @@ async function handleApiRequest(event: UnsEvents["apiGetEvent"], requestId: stri
       const { source, schema: tableSchema } = combineHistorySchemas(tables, await mapHistoryRequests(tables, 1, name => readHistory([name], "schema", () => getTableSchema(questdb, name, historyCancellation?.signal)), historyCancellation?.signal), mappings);
       assertHistoryTransform(source, transform);
       if (query["tableView"] !== undefined) {
-        const payload = await readTableView({
+        const json = await readTableView({
           query, source, schema: tableSchema, parsed: parsedPath, range: exportRange, limit,
           maxScanRows: questdb.maxScanRows, maxResponseBytes: questdb.maxResponseBytes,
           history: historySourceMetadata(tables, mappings, missingTables),
           read: sql => readHistory(tables, "query", () => dataQuery(sql, dataSignal)),
         });
         res.setHeader("Cache-Control", "no-store");
-        res.status(200).json(payload);
+        if (query["tableView"] === "lines") {
+          res.vary("Accept-Encoding");
+          const encoding = req.acceptsEncodings("br", "gzip", "identity");
+          if (!encoding) {
+            res.status(406).end();
+            return;
+          }
+          const encoded = await encodeTableLines(json, encoding);
+          if (encoded.encoding) res.setHeader("Content-Encoding", encoded.encoding);
+          res.status(200).type("application/json").send(encoded.body);
+        } else {
+          res.status(200).type("application/json").send(json);
+        }
         return;
       }
       const tableColumns = tableSchema.columns;

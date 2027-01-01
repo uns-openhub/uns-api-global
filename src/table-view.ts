@@ -249,7 +249,8 @@ export async function readTableView(req: Request) {
     truncated: false,
     raw: { columns },
   };
-  const payload = { data, stats };
-  if (Buffer.byteLength(JSON.stringify(payload)) > req.maxResponseBytes) throw tooLarge();
-  return payload;
+  // Budget the full response before negotiating transport compression.
+  const json = JSON.stringify({ data, stats });
+  if (Buffer.byteLength(json) > req.maxResponseBytes) throw tooLarge();
+  return json;
 }

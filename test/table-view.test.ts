@@ -1,6 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readTableView } from '../src/table-view.js';
+import { readTableView as readJson } from '../src/table-view.js';
+
+async function readTableView(request: Parameters<typeof readJson>[0]) {
+  return JSON.parse(await readJson(request));
+}
 
 const from = '2026-01-01T00:00:00.000123Z',
   to = '2026-01-01T00:01:00.000123Z';
@@ -120,4 +124,14 @@ test('enforce window, scan, and response budgets', async () => {
   await assert.rejects(readTableView({ ...opts, range: null }), { status: 400 });
   await assert.rejects(readTableView({ ...opts, maxScanRows: 1 }), { status: 413 });
   await assert.rejects(readTableView(opts), { status: 502 });  await assert.rejects(readTableView({ ...opts, limit: 1, maxResponseBytes: 20 }), { status: 413 });
+});
+
+test('compressible line batches must still fit the uncompressed byte budget', async () => {
+  const rows = Array.from({ length: 100 }, () => [from, from, 1, 0, 0, from, 0, from, 0, 1]);
+  await assert.rejects(readJson({
+    ...req,
+    query: { tableView: 'lines', fields: '["rpm"]' },
+    maxResponseBytes: 1024,
+    read: async () => output(rows),
+  }), { status: 413 });
 });
